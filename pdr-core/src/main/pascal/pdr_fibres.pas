@@ -25,6 +25,9 @@
     * The reader trusts no pointer.  It never reads past the published
       HeaderSize, EntrySize or EntryCapacity, and it clamps them (the
       entry count to the capacity and to MAX_FIBRE_ENTRIES).
+    * ThreadCount and ThreadEntry list the in-use per-thread entries (an
+      entry with OsThreadId 0 is unused and is skipped).  They read the
+      per-thread table once, on the first call, until Invalidate.
     * Single-threaded: the debugger is one thread, the debuggee is stopped.
 
   TFakeFibreTable and TFakeProcessMemory are test support: a builder that
@@ -110,6 +113,8 @@ type
     function GetFibre(Index: Int; out Entry: TFibreEntry): Boolean;
     function EntryByID(Id: UInt64; out Entry: TFibreEntry): Boolean;
     function CurrentContextOfThread(Tid: UInt64): UInt64;
+    function ThreadCount: Int;
+    function ThreadEntry(Index: Int; out OsThread, ActiveContext: UInt64): Boolean;
     function SlotBlockBase(Context: UInt64): UInt64;
     function FibreName(const Entry: TFibreEntry): String;
   end;
@@ -499,6 +504,27 @@ begin
       Result := FThreadCtx[I];
       Exit;
     end;
+end;
+
+function TFibreTableReader.ThreadCount: Int;
+begin
+  EnsureThreadTable();
+  Result := 0;
+  if FThreadTableOk then
+    Result := Length(FThreadIds);
+end;
+
+function TFibreTableReader.ThreadEntry(Index: Int; out OsThread,
+  ActiveContext: UInt64): Boolean;
+begin
+  Result := False;
+  OsThread := 0;
+  ActiveContext := 0;
+  if (Index < 0) or (Index >= ThreadCount()) then
+    Exit;
+  OsThread := FThreadIds[Index];
+  ActiveContext := FThreadCtx[Index];
+  Result := True;
 end;
 
 function TFibreTableReader.SlotBlockBase(Context: UInt64): UInt64;

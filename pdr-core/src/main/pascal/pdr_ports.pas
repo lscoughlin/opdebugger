@@ -604,6 +604,13 @@ type
       0 when the thread has no entry or no active context. }
     function CurrentContextOfThread(Tid: UInt64): UInt64;
 
+    { The in-use entries of the per-thread table, numbered 0 .. ThreadCount - 1
+      in table order (lazy, cached).  ThreadEntry gives the entry's OS thread
+      id and its active slot context, 0 when the thread runs no fibre.  False
+      when Index is out of range.  ThreadCount is 0 without a table. }
+    function ThreadCount: Int;
+    function ThreadEntry(Index: Int; out OsThread, ActiveContext: UInt64): Boolean;
+
     { The start of the slot block of a slot context (the context header's
       SlotBlock field).  0 when Context is 0 or unreadable.  The kind 6
       address is SlotBlockBase(context) + (LocationData - TlsTemplateAddr). }
