@@ -13,8 +13,8 @@
 program test_dap;
 
 uses
-  Classes, SysUtils, Streams, Json.Types, Json.Reader, pdr_ports, dap_wire, dap_backend,
-  dap_session;
+  Classes, SysUtils, Streams, Json.Types, Json.Reader, pdr_ports, pdr_fibres, dap_wire,
+  dap_backend, dap_session;
 
 type
   TFakeBackend = class(IDebugBackend)
@@ -24,6 +24,8 @@ type
     NextStop: Int;
     LaunchFails: Boolean;
     NextHandle: Int;
+    { The fibre table the backend reports; nil for a program without one }
+    Table: IFibreTable;
     constructor Create;
     destructor Destroy; override;
     function Launch(const AProgram: String; const AArgs: array of String; const ACwd: String;
@@ -41,6 +43,7 @@ type
     procedure Terminate;
     procedure Pause;
     procedure SetCatchExceptions(ACatch: Boolean);
+    function FibreTable: IFibreTable;
     function Take: TStopInfo;
   end;
 
@@ -117,6 +120,11 @@ end;
 procedure TFakeBackend.ClearBreakpoint(AHandle: Int);
 begin
   Log.Add('clear ' + IntToStr(AHandle));
+end;
+
+function TFakeBackend.FibreTable: IFibreTable;
+begin
+  Result := Table;
 end;
 
 function TFakeBackend.Take: TStopInfo;
@@ -594,6 +602,86 @@ begin
   CheckEquals('pause', M.Objects['body'].Strings['reason'], 'stopped because paused');
 end;
 
+{ The threads array of the last threads response }
+function ThreadsArray(C: TCapture): TJSONArray;
+var
+  M: TJSONObject;
+begin
+  M := C.Find('response', 'threads');
+  Result := TJSONArray(M.Objects['body'].Find('threads'));
+end;
+
+{ Threads with a fibre table: 2 running, 5001 parked (5000 Ready, one Blocked)
+  and one Done fibre that is never listed as a thread. }
+procedure TestFibreThreads;
+var
+  B: TFakeBackend;
+  C: TCapture;
+  S: TDapSession;
+  Fake: TFakeFibreTable;
+  Rd: TFibreTableReader;
+  L: TJSONArray;
+  M: TJSONObject;
+  I: Int;
+begin
+  Fake := TFakeFibreTable.Create(5010, 4, 64);
+  for I := 1 to 5000 do
+    Fake.AddFibre(UInt64(I), UInt32(FIBRE_STATE_READY), 0, '');
+  Fake.AddFibre(UInt64(5001), UInt32(FIBRE_STATE_RUNNING), 0, 'worker');
+  Fake.AddFibre(UInt64(5002), UInt32(FIBRE_STATE_RUNNING), 0, '');
+  Fake.AddFibre(UInt64(5003), UInt32(FIBRE_STATE_BLOCKED), 0, '');
+  Fake.AddFibre(UInt64(5004), UInt32(FIBRE_STATE_DONE), 0, '');
+  Rd := TFibreTableReader.Create();
+  Rd.Attach(Fake.Memory, Fake.Locator());
+
+  { Default cap 100: 2 running, 100 parked, one summary entry }
+  NewSession(B, C, S);
+  B.Table := Rd;
+  Launch(S, '');
+  S.Handle(Req('threads', ''));
+  L := ThreadsArray(C);
+  CheckEquals('103', IntToStr(L.Count), 'threads: running, 100 parked, summary');
+  CheckEquals('5001', IntToStr(TJSONObject(L.Items[0]).Integers['id']), 'threads: first running fibre id');
+  CheckEquals('worker', TJSONObject(L.Items[0]).Strings['name'], 'threads: named fibre');
+  CheckEquals('fibre 5002', TJSONObject(L.Items[1]).Strings['name'], 'threads: unnamed fibre');
+  CheckEquals('1', IntToStr(TJSONObject(L.Items[2]).Integers['id']), 'threads: parked in table order');
+  CheckEquals('0', IntToStr(TJSONObject(L.Items[102]).Integers['id']), 'threads: summary id is 0');
+  CheckEquals('4901 more parked fibres not listed; request pdrFibres to list them',
+    TJSONObject(L.Items[102]).Strings['name'], 'threads: summary text');
+
+  { threadCap argument }
+  NewSession(B, C, S);
+  B.Table := Rd;
+  Launch(S, ', "threadCap": 10');
+  S.Handle(Req('threads', ''));
+  CheckEquals('13', IntToStr(ThreadsArray(C).Count), 'threads: threadCap 10');
+
+  { pdrFibres: state filter, offset and limit }
+  S.Handle(Req('pdrFibres', '{"state": "blocked"}'));
+  M := C.Find('response', 'pdrFibres');
+  Check((M <> nil) and M.Booleans['success'], 'pdrFibres succeeds');
+  CheckEquals('1', IntToStr(M.Objects['body'].Integers['total']), 'pdrFibres: blocked total');
+  CheckEquals('5003', IntToStr(TJSONObject(TJSONArray(M.Objects['body'].Find('fibres')).Items[0]).Integers['id']),
+    'pdrFibres: blocked fibre id');
+  S.Handle(Req('pdrFibres', '{"state": "ready", "offset": 4998, "limit": 10}'));
+  M := C.Find('response', 'pdrFibres');
+  CheckEquals('5000', IntToStr(M.Objects['body'].Integers['total']), 'pdrFibres: ready total');
+  CheckEquals('2', IntToStr(TJSONArray(M.Objects['body'].Find('fibres')).Count), 'pdrFibres: offset and limit');
+  S.Handle(Req('pdrFibres', '{"state": "nosuch"}'));
+  M := C.Find('response', 'pdrFibres');
+  Check((M <> nil) and not M.Booleans['success'], 'pdrFibres: unknown state fails');
+
+  { No fibre table: the threads response is the main thread, as before }
+  NewSession(B, C, S);
+  Launch(S, '');
+  S.Handle(Req('threads', ''));
+  Check(Pos('"body":{"threads":[{"id":1,"name":"main"}]}', C.Messages[C.Messages.Count - 1]) > 0,
+    'threads: no table is unchanged');
+  S.Handle(Req('pdrFibres', ''));
+  M := C.Find('response', 'pdrFibres');
+  Check((M <> nil) and not M.Booleans['success'], 'pdrFibres: no table fails');
+end;
+
 begin
   Failures := 0;
   Checks := 0;
@@ -609,6 +697,7 @@ begin
   TestSequenceNumbers();
   TestExceptionFilters();
   TestPause();
+  TestFibreThreads();
   WriteLn(Checks - Failures, '/', Checks, ' checks passed');
   if Failures > 0 then
     Halt(1);

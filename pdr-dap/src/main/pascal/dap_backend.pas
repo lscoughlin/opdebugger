@@ -54,6 +54,10 @@ type
     procedure Pause;
     { Stop when the program raises an exception (the default). }
     procedure SetCatchExceptions(ACatch: Boolean);
+    { The program's fibre table, or nil when the program has none or is not
+      loaded.  The same reader is returned on every call until Launch; it
+      is invalidated at each resume, so its reads show the stopped program. }
+    function FibreTable: IFibreTable;
   end;
 
 function StopInfo(AReason: TStopReason; const AText: String = ''; AExitCode: Int = 0): TStopInfo;

@@ -15,8 +15,8 @@ interface
 
 uses
   Classes, SysUtils,
-  pdr_ports, pdr_engine, pdr_platform, pdr_arch_adapters, pdr_opdf_adapter,
-  dap_backend;
+  pdr_ports, pdr_fibres, pdr_engine, pdr_platform, pdr_arch_adapters,
+  pdr_opdf_adapter, dap_backend;
 
 type
   TEngineBackend = class(IDebugBackend)
@@ -30,6 +30,9 @@ type
     FRunning: Boolean;
     FPauseRequested: Boolean;
     FCatchExceptions: Boolean;
+    { The fibre table reader, made on the first FibreTable call after
+      Launch; nil when the program has no table. }
+    FTable: TFibreTableReader;
     procedure SetRunning(ARunning: Boolean);
     function StopAfter(AOk: Boolean; AStepping: Boolean): TStopInfo;
   public
@@ -50,6 +53,7 @@ type
     procedure Terminate;
     procedure Pause;
     procedure SetCatchExceptions(ACatch: Boolean);
+    function FibreTable: IFibreTable;
   end;
 
 implementation
@@ -64,6 +68,7 @@ end;
 
 destructor TEngineBackend.Destroy;
 begin
+  FTable.Free();
   FLock.Free();
   FEngine.Free();
   inherited Destroy();
@@ -84,6 +89,8 @@ begin
     AError := 'no such working directory: ' + ACwd;
     Exit;
   end;
+  FTable.Free();
+  FTable := nil;
   FController := CreatePlatformController(False);
   FReader := TOPDFReaderAdapter.Create();
   FArch := CreateArchAdapter(FController.GetCpuArch(), FController);
@@ -247,6 +254,26 @@ begin
   FLock.Enter();
   FRunning := ARunning;
   FLock.Leave();
+  { Every run or stop changes the fibre table, so cached reads are dropped }
+  if FTable <> nil then
+    FTable.Invalidate();
+end;
+
+function TEngineBackend.FibreTable: IFibreTable;
+var
+  Loc: TFibreTableLocator;
+begin
+  Result := nil;
+  if (FController = nil) or (FReader = nil) then
+    Exit;
+  if FTable = nil then
+  begin
+    if not FReader.FindFibreTableLocator(Loc) then
+      Exit;
+    FTable := TFibreTableReader.Create();
+    FTable.Attach(FController, Loc);
+  end;
+  Result := FTable;
 end;
 
 procedure TEngineBackend.Pause;

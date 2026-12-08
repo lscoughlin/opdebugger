@@ -6,7 +6,7 @@
   SPDX-License-Identifier: BSD-3-Clause
 
   Turns DAP requests into IDebugBackend calls and answers with responses
-  and events.  One thread ("main", id 1); a frame's id is its index; the
+  and events.  Without a fibre table one thread ("main", id 1); a frame's id is its index; the
   Locals scope of frame N has variablesReference N + 1, its Arguments scope
   (its parameters, apart from its other locals) ArgumentsReference + N,
   and the Globals scope GlobalsReference.
@@ -16,6 +16,33 @@
   program runs unless stopOnEntry).  Execution requests block until the
   program stops; meanwhile the reader thread hands requests to
   HandleWhileRunning, which answers pause at once.
+
+  Threads.  Without a fibre table (or when the table lists no fibre) the
+  threads request answers one thread, id 1, name "main", as it always has.
+  With a fibre table, the threads request lists:
+    * every running fibre (table state Running);
+    * parked fibres (Ready, Sleeping, Blocked, Switched) up to the cap,
+      in table order.  The cap is the launch argument "threadCap" (default
+      100, a negative value is 0);
+    * when fibres were left out, a last entry with id 0 whose name says
+      how many.  Fibre ids are never 0, so the id is unambiguous.
+  A thread's DAP threadId is its fibre's table Id (a counter that is never
+  reused, so the id is stable while the fibre exists).  OS threads that
+  run no fibre are not listed: the fibre table port has no way to
+  enumerate the per-thread table yet.  The stopped event still reports
+  threadId 1.
+
+  Custom request pdrFibres (fibre table only; "no fibre table" otherwise).
+  Arguments, all optional:
+    state    one of ready, running, sleeping, blocked, switched, done,
+             failed, cancelled; absent means every fibre in use
+    offset   index of the first match to return (default 0)
+    limit    matches to return, 1 to 1000 (default: the threadCap value)
+  Response body:
+    fibres   array of objects with the fields id, name, state and index
+             (id is the thread id)
+    total    number of fibres that match the state filter
+    offset, limit   the values used
 }
 unit dap_session;
 
@@ -23,7 +50,7 @@ interface
 
 uses
   Classes, SysUtils, Generics.Collections, Json.Types, Json.Reader, pdr_ports,
-  dap_backend;
+  pdr_fibres, dap_backend;
 
 type
   TDapSend = procedure(const AJson: String) of object;
@@ -34,6 +61,7 @@ type
     FSend: TDapSend;
     FSeq: Int;
     FStopOnEntry: Boolean;
+    FThreadCap: Int;
     FLaunched: Boolean;
     FFinished: Boolean;
     { Breakpoint handles per source path, replaced by each setBreakpoints. }
@@ -49,6 +77,7 @@ type
     procedure DoSetBreakpoints(R: TJSONObject);
     procedure DoConfigurationDone(R: TJSONObject);
     procedure DoThreads(R: TJSONObject);
+    procedure DoPdrFibres(R: TJSONObject);
     procedure DoStackTrace(R: TJSONObject);
     procedure DoScopes(R: TJSONObject);
     procedure DoVariables(R: TJSONObject);
@@ -70,11 +99,20 @@ type
     property Finished: Boolean read FFinished;
   end;
 
+{ The threads list for a fibre table, as the threads response gives it
+  (see the unit comment).  AOmitted is the number of parked fibres left
+  out by ACap; the summary entry is appended when it is above 0.  The
+  caller frees the array. }
+function FibreThreads(ATable: IFibreTable; ACap: Int; out AOmitted: Int): TJSONArray;
+
 implementation
 
 const
   GlobalsReference = 1000000;
   ArgumentsReference = 2000000;
+  DefaultThreadCap = 100;
+  MaxFibrePage = 1000;
+  SummaryThreadId = 0;
 
 function Args(R: TJSONObject): TJSONObject;
 var
@@ -123,11 +161,104 @@ begin
     Result := D.AsBoolean;
 end;
 
+{ True when the fibre table entry is in use }
+function InUse(const E: TFibreEntry): Boolean;
+begin
+  Result := (E.Id <> 0) and (E.State <> FIBRE_STATE_FREE);
+end;
+
+{ True for the states that are listed as parked threads }
+function IsParked(const E: TFibreEntry): Boolean;
+begin
+  Result := InUse(E) and ((E.State = FIBRE_STATE_READY) or
+    (E.State = FIBRE_STATE_SLEEPING) or (E.State = FIBRE_STATE_BLOCKED) or
+    (E.State = FIBRE_STATE_SWITCHED));
+end;
+
+function FibreStateName(AState: UInt32): String;
+begin
+  case AState of
+    FIBRE_STATE_FREE: Result := 'free';
+    FIBRE_STATE_READY: Result := 'ready';
+    FIBRE_STATE_RUNNING: Result := 'running';
+    FIBRE_STATE_SLEEPING: Result := 'sleeping';
+    FIBRE_STATE_BLOCKED: Result := 'blocked';
+    FIBRE_STATE_DONE: Result := 'done';
+    FIBRE_STATE_FAILED: Result := 'failed';
+    FIBRE_STATE_CANCELLED: Result := 'cancelled';
+    FIBRE_STATE_SWITCHED: Result := 'switched';
+  else
+    Result := 'unknown';
+  end;
+end;
+
+{ The state number for a pdrFibres state name; False when unknown }
+function FibreStateCode(const AName: String; out AState: UInt32): Boolean;
+var
+  I: UInt32;
+begin
+  Result := False;
+  for I := FIBRE_STATE_FREE to FIBRE_STATE_SWITCHED do
+    if FibreStateName(I) = AName then
+    begin
+      AState := I;
+      Result := True;
+      Exit;
+    end;
+end;
+
+function FibreThreadObj(ATable: IFibreTable; const E: TFibreEntry): TJSONObject;
+var
+  Name: String;
+begin
+  Name := ATable.FibreName(E);
+  if Name = '' then
+    Name := 'fibre ' + IntToStr(Int(E.Id));
+  Result := TJSONObject.Create();
+  Result.Add('id', Int(E.Id));
+  Result.Add('name', Name);
+end;
+
+function FibreThreads(ATable: IFibreTable; ACap: Int; out AOmitted: Int): TJSONArray;
+var
+  I, N, Shown: Int;
+  E: TFibreEntry;
+  B: TJSONObject;
+begin
+  Result := TJSONArray.Create();
+  AOmitted := 0;
+  Shown := 0;
+  N := ATable.FibreCount();
+  for I := 0 to N - 1 do
+    if ATable.GetFibre(I, E) and InUse(E) and (E.State = FIBRE_STATE_RUNNING) then
+      Result.Add(FibreThreadObj(ATable, E));
+  for I := 0 to N - 1 do
+    if ATable.GetFibre(I, E) and IsParked(E) then
+    begin
+      if Shown < ACap then
+      begin
+        Result.Add(FibreThreadObj(ATable, E));
+        Shown := Shown + 1;
+      end
+      else
+        AOmitted := AOmitted + 1;
+    end;
+  if AOmitted > 0 then
+  begin
+    B := TJSONObject.Create();
+    B.Add('id', SummaryThreadId);
+    B.Add('name', IntToStr(AOmitted) + ' more parked fibres not listed; ' +
+      'request pdrFibres to list them');
+    Result.Add(B);
+  end;
+end;
+
 constructor TDapSession.Create(ABackend: IDebugBackend; ASend: TDapSend);
 begin
   inherited Create();
   FBackend := ABackend;
   FSend := ASend;
+  FThreadCap := DefaultThreadCap;
   FBreakpoints := TDictionary<string, TList<Int>>.Create();
   FLock := TCriticalSection.Create();
 end;
@@ -265,6 +396,9 @@ begin
     end;
   end;
   FStopOnEntry := JBool(A, 'stopOnEntry');
+  FThreadCap := JInt(A, 'threadCap', DefaultThreadCap);
+  if FThreadCap < 0 then
+    FThreadCap := 0;
   if not FBackend.Launch(JStr(A, 'program'), ProgArgs, JStr(A, 'cwd'), Err) then
   begin
     Fail(R, Err);
@@ -357,14 +491,85 @@ procedure TDapSession.DoThreads(R: TJSONObject);
 var
   B, T: TJSONObject;
   L: TJSONArray;
+  Table: IFibreTable;
+  Omitted: Int;
 begin
-  T := TJSONObject.Create();
-  T.Add('id', 1);
-  T.Add('name', 'main');
-  L := TJSONArray.Create();
-  L.Add(T);
+  L := nil;
+  Table := FBackend.FibreTable();
+  if (Table <> nil) and (Table.Status() = ftsOk) then
+  begin
+    L := FibreThreads(Table, FThreadCap, Omitted);
+    if L.Count = 0 then
+    begin
+      L.Free();
+      L := nil;
+    end;
+  end;
+  if L = nil then
+  begin
+    T := TJSONObject.Create();
+    T.Add('id', 1);
+    T.Add('name', 'main');
+    L := TJSONArray.Create();
+    L.Add(T);
+  end;
   B := TJSONObject.Create();
   B.Add('threads', L);
+  Respond(R, B);
+end;
+
+procedure TDapSession.DoPdrFibres(R: TJSONObject);
+var
+  Table: IFibreTable;
+  A, B, O: TJSONObject;
+  L: TJSONArray;
+  StateName: String;
+  Filter: Boolean;
+  WantState: UInt32;
+  Offset, Limit, I, Matched: Int;
+  E: TFibreEntry;
+begin
+  Table := FBackend.FibreTable();
+  if (Table = nil) or (Table.Status() <> ftsOk) then
+  begin
+    Fail(R, 'no fibre table');
+    Exit;
+  end;
+  A := Args(R);
+  StateName := JStr(A, 'state');
+  Filter := StateName <> '';
+  if Filter and not FibreStateCode(StateName, WantState) then
+  begin
+    Fail(R, 'unknown fibre state: ' + StateName);
+    Exit;
+  end;
+  Offset := JInt(A, 'offset', 0);
+  if Offset < 0 then
+    Offset := 0;
+  Limit := JInt(A, 'limit', DefaultThreadCap);
+  if Limit < 1 then
+    Limit := 1;
+  if Limit > MaxFibrePage then
+    Limit := MaxFibrePage;
+  L := TJSONArray.Create();
+  Matched := 0;
+  for I := 0 to Table.FibreCount() - 1 do
+    if Table.GetFibre(I, E) and InUse(E) and ((not Filter) or (E.State = WantState)) then
+    begin
+      if (Matched >= Offset) and (L.Count < Limit) then
+      begin
+        O := FibreThreadObj(Table, E);
+        O.Add('state', FibreStateName(E.State));
+        O.Add('index', E.Index);
+        L.Add(O);
+      end;
+      Matched := Matched + 1;
+    end;
+  B := TJSONObject.Create();
+  B.Add('fibres', L);
+  B.Add('total', Matched);
+  B.Add('offset', Offset);
+  B.Add('limit', Limit);
   Respond(R, B);
 end;
 
@@ -597,6 +802,7 @@ begin
       else if Cmd = 'pause' then DoPause(R)
       else if Cmd = 'configurationDone' then DoConfigurationDone(R)
       else if Cmd = 'threads' then DoThreads(R)
+      else if Cmd = 'pdrFibres' then DoPdrFibres(R)
       else if Cmd = 'stackTrace' then DoStackTrace(R)
       else if Cmd = 'scopes' then DoScopes(R)
       else if Cmd = 'variables' then DoVariables(R)
