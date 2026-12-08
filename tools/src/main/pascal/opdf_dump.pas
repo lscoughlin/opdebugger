@@ -23,7 +23,7 @@ uses
 
 const
   OPDF_DUMP_VERSION = {$EMBEDSTR '../../../target/version.inc'};
-  MAX_REC_TYPE = 25;
+  MAX_REC_TYPE = 27;
 
 type
   TRecordCounts = array[0..MAX_REC_TYPE] of UInt32;
@@ -93,6 +93,8 @@ begin
   if LName = 'utf8string' then Exit(23);
   if LName = 'unwindinfo' then Exit(24);
   if LName = 'runtimehelper' then Exit(25);
+  if LName = 'globalvarex' then Exit(26);
+  if LName = 'fibretable' then Exit(27);
   Result := -1;
 end;
 
@@ -140,6 +142,24 @@ begin
   Name := ReadString(Stream, Def.NameLen);
   WriteLn(Format('    TypeID=%d Address=0x%x Name="%s"',
     [Def.TypeID, Def.Address, Name]));
+end;
+
+procedure DumpGlobalVarEx(Stream: TMemoryInputStream);
+var
+  Def: TDefGlobalVarEx;
+  Name: String;
+  KindStr: String;
+begin
+  Stream.Read(@Def, SizeOf(Def));
+  Name := ReadString(Stream, Def.NameLen);
+  case Def.LocationExpr of
+    0:               KindStr := 'Global';
+    LOC_FIBRE_LOCAL: KindStr := 'FibreLocal';
+  else
+    KindStr := 'Unknown(' + IntToStr(Def.LocationExpr) + ')';
+  end;
+  WriteLn(Format('    TypeID=%d LocExpr=%s LocData=0x%x Name="%s"',
+    [Def.TypeID, KindStr, Def.LocationData, Name]));
 end;
 
 procedure DumpShortString(Stream: TMemoryInputStream);
@@ -494,6 +514,16 @@ begin
   WriteLn(Format('    Kind=%s Address=0x%x', [KindStr, Def.Address]));
 end;
 
+procedure DumpFibreTable(Stream: TMemoryInputStream);
+var
+  Def: TDefFibreTable;
+begin
+  Stream.Read(@Def, SizeOf(Def));
+  WriteLn(Format('    LocatorVersion=%d FibreTable=0x%x ThreadTable=0x%x SwitchRoutine=0x%x TlsTemplate=0x%x',
+    [Def.LocatorVersion, Def.FibreTableAddr, Def.ThreadTableAddr,
+     Def.SwitchRoutineAddr, Def.TlsTemplateAddr]));
+end;
+
 procedure DumpUnitDirectory(Stream: TMemoryInputStream);
 var
   UnitCnt: UInt16;
@@ -696,6 +726,8 @@ begin
           recClassConst:    DumpClassConst(Stream);
           recUnwindInfo:    DumpUnwindInfo(Stream);
           recRuntimeHelper: DumpRuntimeHelper(Stream);
+          recGlobalVarEx:   DumpGlobalVarEx(Stream);
+          recFibreTable:    DumpFibreTable(Stream);
         else
           { Unknown record type — skip }
         end;
