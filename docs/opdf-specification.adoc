@@ -2,8 +2,8 @@
 :toc: left
 :toclevels: 4
 :sectnums:
-:version: 0.5.0
-:date: 2026-03-04
+:version: 0.6.0
+:date: 2026-12-08
 
 == Introduction
 
@@ -133,6 +133,14 @@ The check applies to every header in the section, not just the first. Each compi
 |2 |Those fields are 4 bytes (`LocationData` and `CompanionData` signed, `ValueLen` unsigned). Blaise emits version 2 from commit `4545de3b`.
 |===
 
+The format version stays at 2 for `recGlobalVarEx` (26), `recFibreTable` (27) and location expression 6. Nothing an existing version 2 reader parses changes width or meaning:
+
+* A reader that does not know record types 26 and 27 skips them by `RecSize` (see <<record-types>>). The pdr reader does this: the record dispatch in `pdr_opdf_adapter.pas` has an empty `else` branch and then seeks to the record's start plus `RecSize`.
+* Location expression 6 appears only in `recGlobalVarEx`, never in `recLocalVar`, so no reader meets it in a record it parses.
+* The existing records keep their layouts, including the 4-byte `LocationData` of `recLocalVar` and the 8-byte `Address` of `recGlobalVar`.
+
+The consequence for an older pdr is silent: it omits fibre-local variables and the fibre information, because it skips the records that carry them. It reports no error and no version mismatch.
+
 .Header Flags
 [cols="1,2,4"]
 |===
@@ -193,6 +201,7 @@ ID 0 is reserved to mean "no type" or "void". If a hash produces 0, it is replac
 
 ==== Record Type Enumeration
 
+[[record-types]]
 [source,pascal]
 ----
 TOPDFRecordType = (
@@ -221,9 +230,13 @@ TOPDFRecordType = (
   recClassConst    = 22,  // Class constant (embedded value)
   recUtf8Str       = 23,  // UTF-8 string (Blaise-specific)
   recUnwindInfo    = 24,  // Per-function unwind rules for stack walking
-  recRuntimeHelper = 25   // RTL entry point the debugger may inject
+  recRuntimeHelper = 25,  // RTL entry point the debugger may inject
+  recGlobalVarEx   = 26,  // Global variable with a location expression (8-byte LocationData)
+  recFibreTable    = 27   // Table locator: addresses of the fibre tables, switch routine, TLS template
 );
 ----
+
+Numbers 26 and 27 were the next unused numbers: the record-type enum in `opdf_types.pas` (`TOPDFRecordType`) ends at `recRuntimeHelper = 25`, and this specification assigns nothing above 25.
 
 Readers encountering an unknown record type must use `RecSize` to skip it without error.
 
@@ -753,6 +766,48 @@ end;
 // Fixed part: 14 bytes
 ----
 
+=== Global Variable with Location (recGlobalVarEx = 26)
+
+A global variable whose location is a location expression rather than a plain address. It carries any location expression, not only kind 6; the only producer use today is a fibre-local `threadvar` (`LocationExpr = 6`). A producer writes this record for a fibre-local `threadvar` and does *not* write a `recGlobalVar` for it. A native-TLS `threadvar` keeps its existing record.
+
+[source,pascal]
+----
+TDefGlobalVarEx = packed record
+  TypeID: TTypeID;      // 4 bytes
+  LocationExpr: Byte;   // 1 byte -- location expression type
+  LocationData: QWord;  // 8 bytes -- for every LocationExpr; meaning per kind
+  NameLen: TNameLen;    // 2 bytes
+  // Followed by: Name (NameLen bytes)
+end;
+// Fixed part: 15 bytes
+----
+
+`LocationData` is 8 bytes for every location kind, unlike the 4-byte `LocationData` of `recLocalVar`. For `LocationExpr = 0` it is the absolute address, as `recGlobalVar.Address`. For `LocationExpr = 6` see <<location-expressions>>. A reader that does not know a `LocationExpr` value skips the variable; it can still advance because the record is skipped by `RecSize`.
+
+The record is emitted per unit, in the same group as the unit's other symbol records.
+
+=== Table Locator (recFibreTable = 27)
+
+Carries the linker-resolved addresses pdr needs to read fibre information from the debuggee: the fibre table, the per-thread table, the context-switch routine and the start of the TLS template. The producer emits at most one record per binary (the program object), like `recRuntimeHelper`. It writes none when the program has no application `threadvar` and links no fibre runtime; the reader then shows no fibre information.
+
+[source,pascal]
+----
+TDefFibreTable = packed record
+  LocatorVersion: Byte;     // 1 byte -- layout version of this record; 1 today
+  FibreTableAddr: QWord;    // 8 bytes -- link-time address of the fibre table header (0 if absent)
+  ThreadTableAddr: QWord;   // 8 bytes -- link-time address of the per-thread table header (0 if absent)
+  SwitchRoutineAddr: QWord; // 8 bytes -- link-time address of the context-switch routine (0 if no fibre runtime is linked)
+  TlsTemplateAddr: QWord;   // 8 bytes -- link-time address of the first byte of the TLS template (0 if no threadvar)
+end;
+// Total: 33 bytes
+----
+
+Every address is subject to the same ASLR/PIE slide as every other OPDF address: the runtime address is `Address + Slide`. `TlsTemplateAddr` is the one exception in how it is used: it is only ever subtracted from another link-time address (the formula for kind 6), so no slide applies to it there.
+
+The locator is a separate record type, not a new `recRuntimeHelper` kind. pdr stores runtime helpers in an array indexed by `TRuntimeHelperKind` (`FRuntimeHelperAddr` in `pdr_opdf_adapter.pas`), filled with `TRuntimeHelperKind(DefRuntimeHelper.Kind)` after a check that `Kind <= Ord(High(TRuntimeHelperKind))`. Whether that array access is range-checked was not established (verify first); the decision does not depend on it, because a new record type is skipped by an unchanged reader and a new helper kind could still be mishandled by one. Do not add kinds to `TRuntimeHelperKind` for this purpose.
+
+The layout of the fibre table and the per-thread table, the symbol names the locator addresses refer to, and the platform conventions for those names are specified in the Blaise runtime ABI document, `docs/runtime-abi.adoc` in the Blaise repository. A reader must not assume a field offset that this specification or that document does not state. A reader that finds a `LocatorVersion` it does not know ignores the record.
+
 === Local Variable (recLocalVar = 12)
 
 Stack-based local variable within a function scope.
@@ -1011,10 +1066,16 @@ Location expressions encode where a variable resides at runtime. The `LocationEx
 |Open-array (current frame)
 |Two `LongInt` (8 bytes): the data-pointer slot offset, then the companion `_high` slot offset
 
-|`6..255`
+|`6`
+|Fibre-local slot
+|`QWord` (8 bytes): absolute link-time address of the variable's storage in the TLS template. Appears only in `recGlobalVarEx`, never in `recLocalVar`
+
+|`7..255`
 |Reserved
 |Reserved for register-based, multi-level nesting, or complex expressions
 |===
+
+The `LocationData` operand of kinds 0 to 5 is a 4-byte `LongInt` in `recLocalVar`. `recGlobalVarEx` has an 8-byte `LocationData` for every kind.
 
 .RBP-relative addressing (`LocationExpr = 1`)
 ----
@@ -1057,6 +1118,33 @@ effective_address = tls_base + SignExtend(LocationData)
 ----
 
 NOTE: The TLS base retrieval is platform-specific. On Linux x86_64, it is read via `PTRACE_PEEKUSER` at the `fs_base` offset. Other platforms require platform-specific implementations.
+
+.Fibre-local addressing (`LocationExpr = 6`)
+Used for a `threadvar` whose storage is per fibre, not per OS thread. `LocationData` (8 bytes, in `recGlobalVarEx`) is the absolute link-time address of the variable's storage in the program's TLS template (the linker's `.tdata` plus `.tbss` region). `TlsTemplateAddr` is the link-time address of the first byte of that region, carried by `recFibreTable`. The debugger finds the slot block of the fibre it is inspecting (from the fibre table; see the Blaise runtime ABI document) and computes:
+
+----
+effective_address = SlotBlock(fibre) + ( LocationData - TlsTemplateAddr )
+----
+
+`SlotBlock` is the start of the fibre's slot block, never the thread-pointer-like base the generated code uses. The formula is the same for every object format; what differs is how the linker produced the offset `LocationData - TlsTemplateAddr`:
+
+[cols="2,4"]
+|===
+|Object format |Offset of the variable from the template start, as the linker computes it
+
+|ELF x86-64, TLS variant II (Linux, FreeBSD)
+|`V@tpoff + FTlsSize`, where `V@tpoff` (zero or negative) is `S - FTlsAddr + Addend - FTlsSize` and `FTlsSize` is the TLS region size rounded up to its alignment. The generated code adds `V@tpoff` to the slot pointer, which is `SlotBlock + SlotSize` (the aligned end of the block); pdr starts from `SlotBlock`, so it uses the non-negative difference.
+
+|PE x86-64 (Windows)
+|`V@tpoff`, which is `S - FTlsRva + Addend`, zero or positive. The slot pointer equals `SlotBlock`.
+
+|Mach-O arm64 (macOS)
+|The offset field of the variable's TLV descriptor, which the linker fills with the variable's offset inside the contiguous `__thread_data` then `__thread_bss` region. The slot pointer equals `SlotBlock`. The emitter references the variable's storage label, not the descriptor.
+|===
+
+Both `LocationData` and `TlsTemplateAddr` are link-time addresses and move together under ASLR, so their difference needs no slide. These per-format rules restate the Blaise runtime ABI document, which is authoritative; several of its linker details are marked there as verify first, and a statement here is true only to the extent the implementing card confirmed it.
+
+If the debugger has no slot block for the selected context (for example a thread that is not running a fibre and has no attached root context), it reports the variable as unavailable rather than reading the template.
 
 .Open-array addressing (`LocationExpr = 5`)
 Emitted for open-array parameters (`array of T`), paired with an array type
@@ -1143,6 +1231,12 @@ PDB). Motivated by 3.4x type duplication observed in 93-unit project.
 |Format version 2: the header `Version` field is bumped on layout changes,
 and readers refuse other versions with a message naming both. Version 2
 widens `LocationData`, `CompanionData` and `ValueLen` to 4 bytes.
+
+|0.6.0
+|2026-12-08
+|Specified `recGlobalVarEx` (26), `recFibreTable` (27) and location
+expression 6 (fibre-local slot). The format version stays at 2. Specification
+only: no producer or reader implements these records yet.
 |===
 
 == Appendices
