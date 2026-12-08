@@ -33,6 +33,14 @@
   cancelled or gone from the table.  A step in a program without a table
   behaves as before.  The single-step path is StepProcess (used by
   StepInto); it is per OS thread and is not used across a park.
+
+  Watchpoints in fibre-local slots (E8).  SetWatch arms through
+  ArmWatchOnThread, the only engine code that arms a hardware watchpoint (the
+  adapter decides which OS threads carry the debug registers).  When the
+  watched bytes lie in the slot block of a live fibre in the table
+  (WatchInFibreSlotBlock), SetWatch prints a warning once for that watchpoint
+  (WatchWarning): the watch covers only the OS threads it was armed on and
+  does not follow the fibre when it migrates.  Nothing changes without a table.
 }
 unit pdr_engine;
 
@@ -115,6 +123,7 @@ type
       the stopped thread's registers.  FSelLo/FSelHi are its stack bounds. }
     FFibreReader: TFibreTableReader;
     FFibreStepMessage: String;
+    FWatchWarning: String;            // Set by SetWatch (E8); '' when none
     FStopThread: UInt64;
     FSelFibreId: UInt64;
     FSelParked: Boolean;
@@ -210,6 +219,10 @@ type
     procedure ReportStepStop;
     procedure ApplyFrameOverrides;
     function EvaluateConditionExpr(const Expr: String): Boolean;
+    { The only engine call that arms a hardware watchpoint (E8).  A later
+      re-arm at each fibre switch calls this function as well.  Returns the
+      slot, or -1 when the adapter cannot arm it. }
+    function ArmWatchOnThread(Addr: UInt64; Size: Byte; WatchType: TWatchpointType): Int;
   public
     constructor Create(AProcessController: IProcessController;
                       ADebugInfoReader: IDebugInfoReader;
@@ -305,6 +318,15 @@ type
       cancelled before the step completed ('' otherwise; cleared at the
       start of every step).  The message is also printed. }
     property FibreStepMessage: String read FFibreStepMessage;
+    { Hardware watchpoints in fibre-local slots (E8).  True when the bytes
+      [Addr, Addr+Size) overlap the slot block of a live fibre in the table
+      (any fibre, not only the selected one); Entry is that fibre.  False,
+      with no read, when there is no table or it is not ok. }
+    function WatchInFibreSlotBlock(Addr: UInt64; Size: Byte;
+      out Entry: TFibreEntry): Boolean;
+    { The warning SetWatch printed for the last watchpoint it set ('' when
+      that watchpoint is not in a fibre's slot block). }
+    property WatchWarning: String read FWatchWarning;
     { The source position the process is stopped at; False when it is not
       paused or the address has no line information. }
     function GetCurrentLocation(out FileName: String; out LineNumber: Int): Boolean;
@@ -2527,8 +2549,10 @@ var
   Entry: TWatchpointEntry;
   WatchSize: Byte;
   CurVal: TVariableValue;
+  FibreEntry: TFibreEntry;
 begin
   Result := False;
+  FWatchWarning := '';
 
   if FState = dsIdle then
   begin
@@ -2610,7 +2634,7 @@ begin
   CurVal := EvaluateExpression(VarName);
 
   { Set hardware watchpoint }
-  Slot := FProcessController.SetWatchpoint(Addr, WatchSize, WatchType);
+  Slot := ArmWatchOnThread(Addr, WatchSize, WatchType);
   if Slot < 0 then
   begin
     WriteLn(StdErr, '[ERROR] Cannot set watchpoint (all 4 hardware slots in use)');
@@ -2632,7 +2656,42 @@ begin
   FWatchpoints[High(FWatchpoints)] := Entry;
 
   WriteLn(StdErr, '[INFO] Watchpoint set on ', VarName, ' at $', IntToHex(Addr, 16), ' (slot ', Slot, ')');
+  if WatchInFibreSlotBlock(Addr, WatchSize, FibreEntry) then
+  begin
+    FWatchWarning := '[WARN] Watchpoint on ' + VarName + ': this address lies in a fibre-local ' +
+      'slot block (fibre ' + IntToStr(Int64(FibreEntry.Id)) + '); a hardware watchpoint is armed ' +
+      'per OS thread, so it watches only the threads it was armed on and does not follow the ' +
+      'fibre if it migrates to another thread';
+    WriteLn(StdErr, FWatchWarning);
+  end;
   Result := True;
+end;
+
+function TDebuggerEngine.ArmWatchOnThread(Addr: UInt64; Size: Byte;
+  WatchType: TWatchpointType): Int;
+begin
+  { The adapter decides which OS threads carry the debug registers.  A later
+    re-arm at each fibre switch (decision D1, watchpoint migration) goes
+    through this function too. }
+  Result := FProcessController.SetWatchpoint(Addr, Size, WatchType);
+end;
+
+function TDebuggerEngine.WatchInFibreSlotBlock(Addr: UInt64; Size: Byte;
+  out Entry: TFibreEntry): Boolean;
+var
+  I: Int;
+  Hi: UInt64;
+begin
+  Result := False;
+  if (FFibreReader = nil) or (FFibreReader.Status() <> ftsOk) then
+    Exit;
+  Hi := Addr + UInt64(Size);
+  for I := 0 to FFibreReader.FibreCount() - 1 do
+    if FFibreReader.GetFibre(I, Entry) and (Entry.State <> FIBRE_STATE_FREE) and
+       (Entry.SlotBlock <> 0) and (Entry.SlotSize > 0) then
+      { overlap of [Addr, Hi) with [SlotBlock, SlotBlock + SlotSize) }
+      if (Addr < Entry.SlotBlock + UInt64(Entry.SlotSize)) and (Entry.SlotBlock < Hi) then
+        Exit(True);
 end;
 
 function TDebuggerEngine.RemoveWatch(const VarName: String): Boolean;
