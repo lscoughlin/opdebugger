@@ -1070,6 +1070,41 @@ implement the following records in priority order:
 
 |===
 
+== pdr: Fibre-Local Variables (LocationExpr = 6)
+
+A `threadvar` whose storage is per fibre is written as a `recGlobalVarEx`
+record with `LocationExpr = 6`.  Its `LocationData` (8 bytes) is the link-time
+address of the variable's storage in the TLS template.  The table locator
+(`recFibreTable`) carries `TlsTemplateAddr`, the link-time address of the
+template's first byte.  The record formats are in `docs/opdf-specification.adoc`
+and the runtime layout in the Blaise runtime ABI document.
+
+pdr resolves such a variable in `TTypeSystem` (`pdr-core/src/main/pascal/pdr_typesys.pas`):
+
+----
+address = SlotBlock(context) + (LocationData - TlsTemplateAddr)
+----
+
+* The offset is only the difference of the two link-time addresses, so the
+  load slide cancels.  No absolute value of either is used alone.
+* The slot block base comes from the fibre table port (`IFibreTable`).  With
+  `SelectedFibre` set to a fibre id, it is that fibre's entry `SlotBlock`.
+  With `SelectedFibre` 0 (the default), it is `SlotBlockBase` of the current
+  context of `StoppedOsThread`, read from the per-thread table.
+* The engine sets the inputs `FibreTable`, `TlsTemplateAddr`, `SelectedFibre`
+  and `StoppedOsThread` on the type system.  The engine does not set them yet,
+  so until it does every `LocationExpr = 6` variable shows `<no fibre context>`.
+* When there is no table, no template address, no context for the selected
+  fibre or thread, or the selected fibre id is unknown, the value text is
+  `<no fibre context>` and no address is reported.
+* The same rule applies in the three places that resolve a variable's address
+  in `pdr_typesys.pas`: a variable value, a dotted field access, and the
+  address used by `set`.  `LocationExpr = 4` is unchanged.
+
+The behaviour is covered by `tests/fibre-table`, which uses the fake fibre
+table (`TFakeFibreTable`) and a fake debug-info reader.  No test runs a Blaise
+program that has a fibre-local variable under pdr.
+
 == Reference: Key File Locations
 
 [cols="2,3"]
