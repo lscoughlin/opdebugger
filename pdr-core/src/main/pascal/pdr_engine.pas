@@ -94,7 +94,6 @@ type
       its table entry gave (FSelPC, FSelSP, FSelFP); a running fibre uses
       the stopped thread's registers.  FSelLo/FSelHi are its stack bounds. }
     FFibreReader: TFibreTableReader;
-    FFibreTlsTemplate: UInt64;
     FStopThread: UInt64;
     FSelFibreId: UInt64;
     FSelParked: Boolean;
@@ -147,11 +146,6 @@ type
     function ResumeProcess: Boolean;
     function StepProcess: Boolean;
     procedure RefreshStopThread;
-    { Kind 6 (fibre-local) address: the slot block base of the selected
-      fibre, or of the stopped thread's current context, plus
-      (LocationData - TlsTemplateAddr).  The same rule as TTypeSystem's
-      resolver, which is private to that unit; both read the same table. }
-    function FibreLocalAddress(LocationData: Int64; out Address: UInt64): Boolean;
     { True when the function containing AAddr is the fibre entry
       trampoline (FiberTrampoline in the runtime), where a fibre's stack
       ends. }
@@ -2359,7 +2353,7 @@ begin
   else if VarInfo.LocationExpr = 6 then
   begin
     { Fibre-local threadvar: no table or no context leaves Addr 0 }
-    if not FibreLocalAddress(VarInfo.LocationData, Addr) then
+    if not FTypeSystem.FibreLocalAddress(VarInfo.LocationData, Addr) then
       Addr := 0;
   end
   else
@@ -3055,7 +3049,7 @@ begin
   end
   else if VarInfo.LocationExpr = 6 then
   begin
-    if not FibreLocalAddress(VarInfo.LocationData, BaseAddr) then
+    if not FTypeSystem.FibreLocalAddress(VarInfo.LocationData, BaseAddr) then
       BaseAddr := 0;
   end
   else if VarInfo.LocationExpr = 5 then
@@ -3277,7 +3271,7 @@ begin
   else if VarInfo.LocationExpr = 6 then
   begin
     { Fibre-local threadvar: no table or no context leaves Addr 0 }
-    if not FibreLocalAddress(VarInfo.LocationData, Addr) then
+    if not FTypeSystem.FibreLocalAddress(VarInfo.LocationData, Addr) then
       Addr := 0;
   end
   else
@@ -3603,7 +3597,6 @@ begin
   RefreshStopThread();
   FFibreReader.Free();
   FFibreReader := nil;
-  FFibreTlsTemplate := 0;
   FTypeSystem.FibreTable := nil;
   FTypeSystem.TlsTemplateAddr := 0;
   FSelFibreId := 0;
@@ -3612,7 +3605,6 @@ begin
     Exit;
   FFibreReader := TFibreTableReader.Create();
   FFibreReader.Attach(FProcessController, Loc);
-  FFibreTlsTemplate := Loc.TlsTemplateAddr;
   FTypeSystem.FibreTable := FFibreReader;
   FTypeSystem.TlsTemplateAddr := Loc.TlsTemplateAddr;
 end;
@@ -3657,36 +3649,6 @@ begin
   if FFibreReader <> nil then
     FFibreReader.Invalidate();
   RefreshStopThread();
-end;
-
-function TDebuggerEngine.FibreLocalAddress(LocationData: Int64;
-  out Address: UInt64): Boolean;
-var
-  Base: UInt64;
-  Ctx: UInt64;
-  Entry: TFibreEntry;
-begin
-  Result := False;
-  Address := 0;
-  if (FFibreReader = nil) or (FFibreTlsTemplate = 0) then
-    Exit;
-  if FSelFibreId <> 0 then
-  begin
-    if not FFibreReader.EntryByID(FSelFibreId, Entry) then
-      Exit;
-    Base := Entry.SlotBlock;
-  end
-  else
-  begin
-    Ctx := FFibreReader.CurrentContextOfThread(FStopThread);
-    if Ctx = 0 then
-      Exit;
-    Base := FFibreReader.SlotBlockBase(Ctx);
-  end;
-  if Base = 0 then
-    Exit;
-  Address := Base + UInt64(LocationData - Int64(FFibreTlsTemplate));
-  Result := True;
 end;
 
 function TDebuggerEngine.SelectFibre(Id: UInt64): Boolean;
