@@ -735,6 +735,28 @@ A call that parks the fibre (a wait, a yield) can resume it on a different OS th
 * The fibre check costs one read of the per-thread table and a scan of the fibre table per stop at a step breakpoint; the table is read lazily and only while a step is waiting.
 * Single-stepping instruction by instruction (`step` into a routine that itself switches fibres) still follows the OS thread; only the run-to-breakpoint steps follow the fibre.
 
+=== Decision: A Watchpoint in a Fibre-Local Slot Warns That It Covers the Thread
+
+A fibre-local variable (`LocationExpr = 6`) lives in its fibre's slot block, so a hardware watchpoint on it is set on an address like any other. Hardware watchpoints are per OS thread, and a fibre can resume on another thread, so the watch may not follow the fibre. The decision (D1, watchpoint migration) is that pdr says so rather than hiding it.
+
+* `SetWatch` arms through `ArmWatchOnThread`, the one engine function that calls `IProcessController.SetWatchpoint`. The arming itself is done by each platform adapter; the engine does not program debug registers.
+* When the watched bytes overlap the slot block of any live fibre in the table (`WatchInFibreSlotBlock`, which uses each entry's `SlotBlock` and `SlotSize`; free entries and entries without a block are skipped), `SetWatch` prints a `[WARN]` line once for that watchpoint and sets `WatchWarning`. The text says the watchpoint covers the original OS thread only and does not follow the fibre when it migrates. The check is over every fibre, not only the selected one.
+* Without a table, or with a table that is not ok, nothing is checked and no memory is read. A watch elsewhere sets no warning.
+* Re-arming at each fibre switch is not implemented. When it is, it calls `ArmWatchOnThread`; the control block records the OS thread a fibre last ran on and a per-fibre switch count for that purpose (D1).
+
+Per adapter, as read in the adapter sources for this change (not run on hardware here):
+
+* Linux (`pdr_linux_ptrace`): `SetWatchpoint` writes the debug registers in every traced thread (`WriteDebugRegisterAll`), and a thread that first stops later gets them in `SetupThread`. A watch on a slot address therefore fires on whichever thread runs the fibre.
+* macOS arm64 (`pdr_macos_mach`): `SetWatchpoint` writes the registers of the main thread only (`ApplyWatchpoints` on the main thread port). A watch fires on the main thread, not on the thread the fibre runs on.
+* FreeBSD and Windows: not read for this change.
+
+**Open question**: the D1 wording ("covers the original OS thread only") is true on macOS arm64 and not on Linux, where the watch is armed in every thread and so does follow the fibre. The warning is kept as decided; its wording should be checked against each adapter when the re-arm card lands.
+
+**Trade-offs**:
+
+* The warning is printed when the watchpoint is set. A fibre that is created or migrates later does not produce a second warning.
+* The check reads the fibre table once per `SetWatch` and scans its entries; watchpoints are rare, so this is not on any hot path.
+
 == Platform Support Matrix
 
 [cols="1,1,1,2,1"]

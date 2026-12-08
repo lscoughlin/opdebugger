@@ -24,7 +24,11 @@
   StepLine, StepOut and StepInto over a scripted controller: a step over a
   parking call skips a stop in another fibre, stops in the fibre it started
   in on another OS thread, reports a fibre that ended, and behaves as before
-  without a table.  Exit code 0 when every check passes.
+  without a table.  The watchpoint tests (TestWatchFibreSlot) check which
+  watched bytes lie in a fibre's slot block (the block ends are exact), that
+  SetWatch warns only for a fibre-local watch inside a block, and that
+  nothing is checked or read without a table.  Exit code 0 when every check
+  passes.
 }
 program test_fibre_table;
 
@@ -804,6 +808,8 @@ type
     SPc, SSp: array[0..3] of UInt64;
     ResumeCalls, SetCount, ClearCount: Int;
     LastBp, Cur: UInt64;
+    { When True, SetWatchpoint arms (slot 0); otherwise it refuses (-1) }
+    WatchOk: Boolean;
     constructor Create(AMem: TFakeProcessMemory; ATbl: TFakeFibreTable);
     { A stop at AAddr on thread ATid with SP ASp.  The per-thread table then
       has ATid1 on ACtx1 and ATid2 on ACtx2 (0: leave it); the fibre at
@@ -993,7 +999,10 @@ end;
 function TScriptProc.SetWatchpoint(Address: UInt64; Size: Byte;
   WatchType: TWatchpointType): Int;
 begin
-  Result := -1;
+  if WatchOk then
+    Result := 0
+  else
+    Result := -1;
 end;
 
 function TScriptProc.ClearWatchpoint(Slot: Int): Boolean;
@@ -1518,6 +1527,65 @@ begin
   T.Free();
 end;
 
+{ Hardware watchpoints in fibre-local slot blocks (E8).  The fake table has
+  fibre 100 at block 0 and fibre 101 at block 1, each 64 bytes, back to back. }
+procedure TestWatchFibreSlot;
+var
+  E: TFibreEntry;
+  Base0, Base1: UInt64;
+  Before: Int;
+begin
+  WriteLn('watchpoints in fibre-local slot blocks');
+  StepWorld(True);
+  Base0 := SW_T.SlotBlockOf(0);
+  Base1 := SW_T.SlotBlockOf(1);
+  Check('inside the block of fibre 100',
+    SW_Eng.WatchInFibreSlotBlock(Base0 + 8, 4, E) and (E.Id = 100));
+  Check('inside the block of fibre 101',
+    SW_Eng.WatchInFibreSlotBlock(Base1 + 8, 4, E) and (E.Id = 101));
+  Check('last byte of a block',
+    SW_Eng.WatchInFibreSlotBlock(Base0 + 63, 1, E) and (E.Id = 100));
+  Check('straddles the start of a block',
+    SW_Eng.WatchInFibreSlotBlock(Base0 - 4, 8, E) and (E.Id = 100));
+  Check('one byte past the end of block 1: no',
+    not SW_Eng.WatchInFibreSlotBlock(Base1 + 64, 1, E));
+  Check('one byte before block 0: no',
+    not SW_Eng.WatchInFibreSlotBlock(Base0 - 1, 1, E));
+  Check('an ordinary address: no',
+    not SW_Eng.WatchInFibreSlotBlock(UInt64($9000), 4, E));
+
+  { SetWatch on a fibre-local variable: its address is in the selected
+    fibre's block, so the warning names fibre 100 }
+  SW_Fake.Known := MakeFibreVar('Counter', 6, Int64(SW_T.Locator().TlsTemplateAddr + $10));
+  SW_Proc.WatchOk := True;
+  Check('SetWatch arms a fibre-local variable', SW_Eng.SetWatch('Counter', wtWrite));
+  Check('warning names the fibre', Pos('fibre 100', SW_Eng.WatchWarning) >= 0,
+    SW_Eng.WatchWarning);
+  Check('warning says the original OS thread only',
+    Pos('original OS thread only', SW_Eng.WatchWarning) >= 0);
+
+  { A watch elsewhere: armed, no warning, and the warning is cleared }
+  SW_Fake.Known := MakeFibreVar('Counter', 0, 0);
+  SW_Fake.Known.Address := UInt64($9000);
+  Check('SetWatch on an ordinary address arms', SW_Eng.SetWatch('Counter', wtWrite));
+  Check('no warning outside the blocks', SW_Eng.WatchWarning = '', SW_Eng.WatchWarning);
+  StepWorldFree();
+
+  { No table: nothing is checked, nothing is read }
+  StepWorld(False);
+  SW_Proc.WatchOk := True;
+  Base0 := SW_T.SlotBlockOf(0);
+  Before := SW_T.Memory.ReadCount;
+  Check('no table: no fibre block', not SW_Eng.WatchInFibreSlotBlock(Base0 + 8, 4, E));
+  Check('no table: no read made', SW_T.Memory.ReadCount = Before,
+    'reads=' + IntToStr(SW_T.Memory.ReadCount));
+  SW_Fake.Known := MakeFibreVar('Counter', 0, 0);
+  SW_Fake.Known.Address := UInt64($9000);
+  Check('no table: SetWatch arms and warns about nothing',
+    SW_Eng.SetWatch('Counter', wtWrite) and (SW_Eng.WatchWarning = ''));
+  StepWorldFree();
+end;
+
 begin
   WriteLn('Fibre table reader tests');
   TestFewFibres();
@@ -1529,6 +1597,7 @@ begin
   TestFibreLocal();
   TestEngineStack();
   TestStepOverPark();
+  TestWatchFibreSlot();
   WriteLn();
   WriteLn(Passed, ' passed, ', Failed, ' failed');
   if Failed > 0 then
