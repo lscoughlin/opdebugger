@@ -1726,7 +1726,7 @@ begin
     RIP := GetEffectiveRIP();
     InstancePtr := GetEffectiveRBP();
     if InstancePtr <> 0 then
-      VarInfo.Address := InstancePtr + VarInfo.LocationData;
+      VarInfo.Address := InstancePtr + UInt64(Int64(VarInfo.LocationData));
   end
   else if VarInfo.LocationExpr = 2 then
   begin
@@ -1735,7 +1735,7 @@ begin
     begin
       PtrSize := FDebugInfoReader.GetPointerSize();
       if ReadPointerValue(FProcessController, InstancePtr, PtrSize, InstancePtr) then
-        VarInfo.Address := InstancePtr + VarInfo.LocationData;
+        VarInfo.Address := InstancePtr + UInt64(Int64(VarInfo.LocationData));
     end;
   end
   else if VarInfo.LocationExpr = 3 then
@@ -1912,7 +1912,7 @@ begin
   begin
     InstancePtr := GetEffectiveRBP();
     if InstancePtr <> 0 then
-      VarInfo.Address := InstancePtr + VarInfo.LocationData;
+      VarInfo.Address := InstancePtr + UInt64(Int64(VarInfo.LocationData));
   end
   else if VarInfo.LocationExpr = 2 then
   begin
@@ -1921,7 +1921,7 @@ begin
     begin
       PtrSize := FDebugInfoReader.GetPointerSize();
       if ReadPointerValue(FProcessController, InstancePtr, PtrSize, InstancePtr) then
-        VarInfo.Address := InstancePtr + VarInfo.LocationData;
+        VarInfo.Address := InstancePtr + UInt64(Int64(VarInfo.LocationData));
     end;
   end
   else if VarInfo.LocationExpr = 3 then
@@ -2172,7 +2172,7 @@ begin
     RBP := GetEffectiveRBP();
     if RBP <> 0 then
     begin
-      ComputedVarInfo.Address := RBP + VarInfo.LocationData;
+      ComputedVarInfo.Address := RBP + UInt64(Int64(VarInfo.LocationData));
       if gVerbose then
         WriteLn(StdErr, '[DEBUG] Computed address for ', VarInfo.Name, ': RBP=$',
                 IntToHex(RBP, 16), ' + ', VarInfo.LocationData, ' = $',
@@ -2188,7 +2188,7 @@ begin
       PtrSize := FDebugInfoReader.GetPointerSize();
       if ReadPointerValue(FProcessController, RBP, PtrSize, ParentRBP) then
       begin
-        ComputedVarInfo.Address := ParentRBP + VarInfo.LocationData;
+        ComputedVarInfo.Address := ParentRBP + UInt64(Int64(VarInfo.LocationData));
         if gVerbose then
           WriteLn(StdErr, '[DEBUG] Computed parent frame address for ', VarInfo.Name,
                   ': ParentRBP=$', IntToHex(ParentRBP, 16), ' + ', VarInfo.LocationData,
@@ -2236,7 +2236,7 @@ begin
     RBP := GetEffectiveRBP();
     if RBP <> 0 then
     begin
-      ComputedVarInfo.Address := RBP + VarInfo.LocationData;
+      ComputedVarInfo.Address := RBP + UInt64(Int64(VarInfo.LocationData));
       ComputedVarInfo.CompanionAddr := RBP + UInt64(Int64(VarInfo.CompanionData));
       if gVerbose then
         WriteLn(StdErr, '[DEBUG] Computed open-array for ', VarInfo.Name,

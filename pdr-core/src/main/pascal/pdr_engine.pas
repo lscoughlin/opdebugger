@@ -2602,7 +2602,7 @@ begin
         end;
         if RBP <> 0 then
         begin
-          SelfAddr := RBP + SelfVarInfo.LocationData;
+          SelfAddr := RBP + UInt64(Int64(SelfVarInfo.LocationData));
           FillByte(PtrBuf, SizeOf(PtrBuf), 0);
           if FProcessController.ReadMemory(SelfAddr, 8, @PtrBuf) then
           begin
@@ -2937,7 +2937,7 @@ begin
       RBP := FProcessController.GetLastBreakpointRBP();
       if RBP = 0 then RBP := FProcessController.GetFrameBasePointer();
     end;
-    BaseAddr := RBP + VarInfo.LocationData;
+    BaseAddr := RBP + UInt64(Int64(VarInfo.LocationData));
   end
   else if VarInfo.LocationExpr = 3 then
   begin
@@ -2974,7 +2974,7 @@ begin
       RBP := FProcessController.GetLastBreakpointRBP();
       if RBP = 0 then RBP := FProcessController.GetFrameBasePointer();
     end;
-    BaseAddr := RBP + VarInfo.LocationData;
+    BaseAddr := RBP + UInt64(Int64(VarInfo.LocationData));
   end
   else
     BaseAddr := VarInfo.Address;
@@ -3153,7 +3153,7 @@ begin
       RBP := FProcessController.GetLastBreakpointRBP();
       if RBP = 0 then RBP := FProcessController.GetFrameBasePointer();
     end;
-    Addr := RBP + VarInfo.LocationData;
+    Addr := RBP + UInt64(Int64(VarInfo.LocationData));
   end
   else if VarInfo.LocationExpr = 3 then
   begin
