@@ -718,6 +718,23 @@ The stop thread's id comes from a new port method, `IProcessController.GetStopTh
 * Selecting a running fibre on a thread other than the stop thread would need a port to read another thread's registers; that is left out so the port gains one method only.
 * The Windows and FreeBSD adapters cannot take part in running-fibre selection until they report their stop thread.
 
+=== Decision: A Step Over a Parking Call Follows the Fibre
+
+A call that parks the fibre (a wait, a yield) can resume it on a different OS thread. Single-step state belongs to one OS thread, so `next`, `finish` and the step over a call without debug information (inside `step`) must not depend on the thread. These steps already run the process on to temporary breakpoints with every thread resumed (`StepLine` plants one on each later line of the function, `StepOut` and `RunToReturn` one on the return address). With a fibre table they now follow the fibre that started the step:
+
+* At the start the engine records the fibre running on the stop thread (`RunningFibreId`: the table entry whose context is the thread's active context in the per-thread table). A program without a table locator, or a stop thread the table does not list, records no fibre and the step behaves exactly as it did before.
+* `ResumeForFibreStep` resumes all threads. When the stop is at one of the step's own breakpoints (not at a user breakpoint, not any other event) and the stop thread runs another fibre, the stop is skipped silently, the breakpoints stay armed and the process resumes. When the stop thread runs the recorded fibre, whichever OS thread that is, the step ends there. The stack pointer check of `RunToReturn` (a deeper activation of the same routine) still applies; a fibre keeps its stack when it moves between threads, so the check stays valid.
+* A fibre is cancelled by an `EFiberCancelled` raise at its suspension point, which reaches pdr's raise hook first. While a step follows a fibre (and `catchcancel` is off), a cancellation raise on the thread that runs the followed fibre ends the step with the message below; one raised in another fibre is skipped silently, as `continue` skips it. Any other raise ends the step as it did before.
+* When the step cannot complete the engine says so and stops: at each skipped stop, and at any other stop that ends the step (a user breakpoint, a pause), it reads the fibre's table entry. If the fibre is gone from the table or its state is done, failed or cancelled, the step ends at the current stop, removes its breakpoints, prints a message naming the fibre (also available as `FibreStepMessage`) and the process stays paused. A fibre that exits with no stop of any kind is noticed only when the process exits (the usual terminated message).
+* Without a table locator, or on an adapter whose `GetStopThreadId` returns 0 (FreeBSD and Windows today), no fibre is recorded and every step keeps the per-thread behaviour it had.
+* The per-thread single-step path is `TDebuggerEngine.StepProcess`; `StepInto` uses it, and it is not used across a park. A later hardware watchpoint re-arm at a context switch can reuse it and `RunningFibreId`.
+
+**Trade-offs**:
+
+* A stop caused by something other than the step's own breakpoints (a user breakpoint in another fibre, an exception, a signal) ends the step as before; the user sees that stop, not a silent skip.
+* The fibre check costs one read of the per-thread table and a scan of the fibre table per stop at a step breakpoint; the table is read lazily and only while a step is waiting.
+* Single-stepping instruction by instruction (`step` into a routine that itself switches fibres) still follows the OS thread; only the run-to-breakpoint steps follow the fibre.
+
 == Platform Support Matrix
 
 [cols="1,1,1,2,1"]

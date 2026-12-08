@@ -20,7 +20,11 @@
   entry trampoline and at the fibre's stack bounds, a fibre that never ran,
   a running fibre on the stop thread, the refusals of SelectFibre, kind 6
   variables through the engine, the unchanged stack of the stopped thread,
-  and the stop thread id.  Exit code 0 when every check passes.
+  and the stop thread id.  The step tests (TestStepOverPark) drive
+  StepLine, StepOut and StepInto over a scripted controller: a step over a
+  parking call skips a stop in another fibre, stops in the fibre it started
+  in on another OS thread, reports a fibre that ended, and behaves as before
+  without a table.  Exit code 0 when every check passes.
 }
 program test_fibre_table;
 
@@ -41,6 +45,15 @@ type
     FuncCount: Int;
     HasLocator: Boolean;
     Loc: TFibreTableLocator;
+    { Source lines of one routine: LineAddr[i] starts line LineNo[i];
+      they cover [LineLo, LineHi) of file 'w.pas' }
+    LineAddr: array[0..7] of UInt64;
+    LineNo: array[0..7] of UInt32;
+    LineCount: Int;
+    LineLo, LineHi: UInt64;
+    { The address FindRuntimeHelper gives for the raise hook (0: none) }
+    RaiseAddr: UInt64;
+    procedure AddLine(AAddr: UInt64; ANo: UInt32);
     procedure AddFunc(ALo, AHi: UInt64; const AName: String);
     function Load(const BinaryPath: String): Boolean;
     function FindVariable(const Name: String; out VarInfo: TVariableInfo): Boolean;
@@ -134,14 +147,45 @@ begin
   Result := False;
 end;
 
+procedure TFakeDebugInfo.AddLine(AAddr: UInt64; ANo: UInt32);
+begin
+  LineAddr[LineCount] := AAddr;
+  LineNo[LineCount] := ANo;
+  Inc(LineCount);
+end;
+
 function TFakeDebugInfo.FindLineByAddress(Address: UInt64; out LineInfo: TLineInfo): Boolean;
+var
+  I, Best: Int;
 begin
   Result := False;
+  if (Address < LineLo) or (Address >= LineHi) then
+    Exit;
+  Best := -1;
+  for I := 0 to LineCount - 1 do
+    if (LineAddr[I] <= Address) and ((Best < 0) or (LineAddr[I] > LineAddr[Best])) then
+      Best := I;
+  if Best < 0 then
+    Exit;
+  LineInfo.Address := LineAddr[Best];
+  LineInfo.FileName := 'w.pas';
+  LineInfo.LineNumber := LineNo[Best];
+  LineInfo.ColumnNumber := 0;
+  Result := True;
 end;
 
 function TFakeDebugInfo.GetFileLineEntries(const FileName: String): TLineInfoArray;
+var
+  I: Int;
 begin
-  SetLength(Result, 0);
+  SetLength(Result, LineCount);
+  for I := 0 to LineCount - 1 do
+  begin
+    Result[I].Address := LineAddr[I];
+    Result[I].FileName := 'w.pas';
+    Result[I].LineNumber := LineNo[I];
+    Result[I].ColumnNumber := 0;
+  end;
 end;
 
 procedure TFakeDebugInfo.AddFunc(ALo, AHi: UInt64; const AName: String);
@@ -207,7 +251,13 @@ function TFakeDebugInfo.FindRuntimeHelper(Kind: TRuntimeHelperKind;
   out Address: UInt64): Boolean;
 begin
   Address := 0;
-  Result := False;
+  if (Kind = rhkRaise) and (RaiseAddr <> 0) then
+  begin
+    Address := RaiseAddr;
+    Result := True;
+  end
+  else
+    Result := False;
 end;
 
 function TFakeDebugInfo.FindFibreTableLocator(out Locator: TFibreTableLocator): Boolean;
@@ -221,6 +271,12 @@ type
   { The x86-64 architecture adapter reduced to what the stack walk asks }
   TFakeArch = class(TObject, IArchAdapter)
   public
+    { What GetReturnAddress gives (0: it fails) and what IsCallInto reports
+      (CallRet 0: no call) }
+    RetAddr: UInt64;
+    CallRet, CallSP: UInt64;
+    { Argument 0 of a routine stopped at its entry (0: it fails) }
+    Arg0: UInt64;
     function GetArch(): TCpuArch;
     function GetPointerSize(): Byte;
     function GetWordSize(): Byte;
@@ -273,15 +329,15 @@ end;
 
 function TFakeArch.GetArgument(const Regs: TRegisters; N: Int; out Value: UInt64): Boolean;
 begin
-  Value := 0;
-  Result := False;
+  Value := Arg0;
+  Result := (N = 0) and (Arg0 <> 0);
 end;
 
 function TFakeArch.GetReturnAddress(const Regs: TRegisters; AtEntry: Boolean;
   out Addr: UInt64): Boolean;
 begin
-  Addr := 0;
-  Result := False;
+  Addr := RetAddr;
+  Result := RetAddr <> 0;
 end;
 
 function TFakeArch.GetCallerAtEntry(const Regs: TRegisters; AStep: Int;
@@ -305,9 +361,9 @@ end;
 function TFakeArch.IsCallInto(const ABefore, AAfter: TRegisters;
   out AReturnAddr, AReturnSP: UInt64): Boolean;
 begin
-  AReturnAddr := 0;
-  AReturnSP := 0;
-  Result := False;
+  AReturnAddr := CallRet;
+  AReturnSP := CallSP;
+  Result := CallRet <> 0;
 end;
 
 function TFakeArch.FormatRegisters(const Regs: TRegisters): TStringArray;
@@ -729,6 +785,540 @@ begin
   end;
 end;
 
+type
+  { An IProcessController that replays a script over a fake process memory:
+    each Resume pops the next stop (address, OS thread, the per-thread table
+    and the state of one fibre as they are then), each Step pops the next
+    register state.  A Resume with the script used up ends the process.
+    Breakpoint calls are counted. }
+  TScriptProc = class(TObject, IProcessController)
+  public
+    Mem: TFakeProcessMemory;
+    Tbl: TFakeFibreTable;
+    RCount, RPos: Int;
+    RAddr, RTid, RSp: array[0..7] of UInt64;
+    RTid1, RCtx1, RTid2, RCtx2: array[0..7] of UInt64;
+    REnd: array[0..7] of Int;
+    RState: array[0..7] of UInt32;
+    SCount, SPos: Int;
+    SPc, SSp: array[0..3] of UInt64;
+    ResumeCalls, SetCount, ClearCount: Int;
+    LastBp, Cur: UInt64;
+    constructor Create(AMem: TFakeProcessMemory; ATbl: TFakeFibreTable);
+    { A stop at AAddr on thread ATid with SP ASp.  The per-thread table then
+      has ATid1 on ACtx1 and ATid2 on ACtx2 (0: leave it); the fibre at
+      table index AEnd (-1: none) gets AState. }
+    procedure AddResume(AAddr, ATid, ASp: UInt64; ATid1, ACtx1, ATid2, ACtx2: UInt64;
+      AEnd: Int; AState: UInt32);
+    procedure AddStep(APc, ASp: UInt64);
+    function Launch(const BinaryPath: String): Boolean;
+    function Attach(PID: Int): Boolean;
+    function Detach: Boolean;
+    function Resume: Boolean;
+    function Step: Boolean;
+    function ReadMemory(Address: UInt64; Size: UInt32; Buffer: Pointer): Boolean;
+    function WriteMemory(Address: UInt64; Size: UInt32; Buffer: Pointer): Boolean;
+    function GetCpuArch(): TCpuArch;
+    function KillProcess(): Boolean;
+    function GetRegisters(out ARegs: TRegisters): Boolean;
+    function SetRegisters(const ARegs: TRegisters): Boolean;
+    function SetBreakpoint(Address: UInt64): Boolean;
+    function RemoveBreakpoint(Address: UInt64): Boolean;
+    function GetCurrentAddress: UInt64;
+    function GetFrameBasePointer: UInt64;
+    function GetLastBreakpointAddress: UInt64;
+    function GetLastBreakpointRBP: UInt64;
+    function SetCommandLineArgs(const Args: array of String): Boolean;
+    function SetWatchpoint(Address: UInt64; Size: Byte;
+      WatchType: TWatchpointType): Int;
+    function ClearWatchpoint(Slot: Int): Boolean;
+    function GetFiredWatchpoint: Int;
+    function InjectCall(MethodAddr, SelfPtr: UInt64;
+      ManagedReturn: Boolean; out RetValue: UInt64): Boolean;
+    function SendInterrupt: Boolean;
+    function GetLoadBase(const BinaryPath: String): UInt64;
+    function GetTLSBase: UInt64;
+    function GetStopThreadId: UInt64;
+  end;
+
+constructor TScriptProc.Create(AMem: TFakeProcessMemory; ATbl: TFakeFibreTable);
+begin
+  inherited Create();
+  Mem := AMem;
+  Tbl := ATbl;
+  Cur := Mem.Regs.PC;
+end;
+
+procedure TScriptProc.AddResume(AAddr, ATid, ASp: UInt64;
+  ATid1, ACtx1, ATid2, ACtx2: UInt64; AEnd: Int; AState: UInt32);
+begin
+  RAddr[RCount] := AAddr;
+  RTid[RCount] := ATid;
+  RSp[RCount] := ASp;
+  RTid1[RCount] := ATid1;
+  RCtx1[RCount] := ACtx1;
+  RTid2[RCount] := ATid2;
+  RCtx2[RCount] := ACtx2;
+  REnd[RCount] := AEnd;
+  RState[RCount] := AState;
+  Inc(RCount);
+end;
+
+procedure TScriptProc.AddStep(APc, ASp: UInt64);
+begin
+  SPc[SCount] := APc;
+  SSp[SCount] := ASp;
+  Inc(SCount);
+end;
+
+function TScriptProc.Launch(const BinaryPath: String): Boolean;
+begin
+  Result := False;
+end;
+
+function TScriptProc.Attach(PID: Int): Boolean;
+begin
+  Result := True;
+end;
+
+function TScriptProc.Detach: Boolean;
+begin
+  Result := True;
+end;
+
+function TScriptProc.Resume: Boolean;
+begin
+  Inc(ResumeCalls);
+  if RPos >= RCount then
+  begin
+    Cur := 0;
+    LastBp := 0;
+    Exit(True);
+  end;
+  if RTid1[RPos] <> 0 then
+    Tbl.SetThreadActive(RTid1[RPos], RCtx1[RPos]);
+  if RTid2[RPos] <> 0 then
+    Tbl.SetThreadActive(RTid2[RPos], RCtx2[RPos]);
+  if REnd[RPos] >= 0 then
+    Tbl.SetState(REnd[RPos], RState[RPos]);
+  Mem.StopTid := RTid[RPos];
+  Mem.Regs.PC := RAddr[RPos];
+  Mem.Regs.SP := RSp[RPos];
+  Cur := RAddr[RPos];
+  LastBp := RAddr[RPos];
+  Inc(RPos);
+  Result := True;
+end;
+
+function TScriptProc.Step: Boolean;
+begin
+  if SPos >= SCount then
+    Exit(False);
+  Mem.Regs.PC := SPc[SPos];
+  Mem.Regs.SP := SSp[SPos];
+  Cur := SPc[SPos];
+  LastBp := 0;
+  Inc(SPos);
+  Result := True;
+end;
+
+function TScriptProc.ReadMemory(Address: UInt64; Size: UInt32; Buffer: Pointer): Boolean;
+begin
+  Result := Mem.ReadMemory(Address, Size, Buffer);
+end;
+
+function TScriptProc.WriteMemory(Address: UInt64; Size: UInt32; Buffer: Pointer): Boolean;
+begin
+  Result := Mem.WriteMemory(Address, Size, Buffer);
+end;
+
+function TScriptProc.GetCpuArch(): TCpuArch;
+begin
+  Result := Mem.GetCpuArch();
+end;
+
+function TScriptProc.KillProcess(): Boolean;
+begin
+  Result := False;
+end;
+
+function TScriptProc.GetRegisters(out ARegs: TRegisters): Boolean;
+begin
+  ARegs := Mem.Regs;
+  Result := True;
+end;
+
+function TScriptProc.SetRegisters(const ARegs: TRegisters): Boolean;
+begin
+  Result := False;
+end;
+
+function TScriptProc.SetBreakpoint(Address: UInt64): Boolean;
+begin
+  Inc(SetCount);
+  Result := True;
+end;
+
+function TScriptProc.RemoveBreakpoint(Address: UInt64): Boolean;
+begin
+  Inc(ClearCount);
+  Result := True;
+end;
+
+function TScriptProc.GetCurrentAddress: UInt64;
+begin
+  Result := Cur;
+end;
+
+function TScriptProc.GetFrameBasePointer: UInt64;
+begin
+  Result := 0;
+end;
+
+function TScriptProc.GetLastBreakpointAddress: UInt64;
+begin
+  Result := LastBp;
+end;
+
+function TScriptProc.GetLastBreakpointRBP: UInt64;
+begin
+  Result := 0;
+end;
+
+function TScriptProc.SetCommandLineArgs(const Args: array of String): Boolean;
+begin
+  Result := False;
+end;
+
+function TScriptProc.SetWatchpoint(Address: UInt64; Size: Byte;
+  WatchType: TWatchpointType): Int;
+begin
+  Result := -1;
+end;
+
+function TScriptProc.ClearWatchpoint(Slot: Int): Boolean;
+begin
+  Result := False;
+end;
+
+function TScriptProc.GetFiredWatchpoint: Int;
+begin
+  Result := -1;
+end;
+
+function TScriptProc.InjectCall(MethodAddr, SelfPtr: UInt64;
+  ManagedReturn: Boolean; out RetValue: UInt64): Boolean;
+begin
+  RetValue := 0;
+  Result := False;
+end;
+
+function TScriptProc.SendInterrupt: Boolean;
+begin
+  Result := False;
+end;
+
+function TScriptProc.GetLoadBase(const BinaryPath: String): UInt64;
+begin
+  Result := 0;
+end;
+
+function TScriptProc.GetTLSBase: UInt64;
+begin
+  Result := 0;
+end;
+
+function TScriptProc.GetStopThreadId: UInt64;
+begin
+  Result := Mem.StopTid;
+end;
+
+{ A fixture for the step tests: fibre 100 (table index 0) runs on thread 501,
+  the stop thread, fibre 101 (index 1) on thread 777.  Worker is at
+  $5000..$5100 with lines 10, 11 and 12 at $5010, $5020 and $5030; the
+  stop thread is in line 10. }
+const
+  STEP_FN = $5000;
+  STEP_L10 = $5010;
+  STEP_L11 = $5020;
+  STEP_L12 = $5030;
+  STEP_RAISE = $5200;
+
+var
+  SW_T: TFakeFibreTable;
+  SW_Fake: TFakeDebugInfo;
+  SW_Arch: TFakeArch;
+  SW_Proc: TScriptProc;
+  SW_Eng: TDebuggerEngine;
+
+procedure StepWorld(AWithTable: Boolean);
+begin
+  SW_T := TFakeFibreTable.Create(8, 4, 64);
+  SW_T.AddFibre(100, FIBRE_STATE_RUNNING, 0, 'own');
+  SW_T.AddFibre(101, FIBRE_STATE_RUNNING, 0, 'other');
+  SW_T.AddThread(501, SW_T.ContextOf(0), SW_T.ContextOf(0), 0);
+  SW_T.AddThread(777, SW_T.ContextOf(1), SW_T.ContextOf(1), 0);
+  SW_T.SetThreads(0, 501, 501, 0);
+  SW_T.SetThreads(1, 777, 777, 0);
+  SW_Fake := TFakeDebugInfo.Create();
+  SW_Fake.AddFunc(STEP_FN, STEP_FN + $100, 'Worker');
+  SW_Fake.AddLine(STEP_L10, 10);
+  SW_Fake.AddLine(STEP_L11, 11);
+  SW_Fake.AddLine(STEP_L12, 12);
+  SW_Fake.LineLo := STEP_FN;
+  SW_Fake.LineHi := STEP_FN + $100;
+  SW_Fake.HasLocator := AWithTable;
+  SW_Fake.Loc := SW_T.Locator();
+  SW_Fake.RaiseAddr := STEP_RAISE;
+  SW_Arch := TFakeArch.Create();
+  FillByte(SW_T.Memory.Regs, SizeOf(SW_T.Memory.Regs), 0);
+  SW_T.Memory.Regs.PC := STEP_L10 + 4;
+  SW_T.Memory.Regs.SP := $7000;
+  SW_T.Memory.HaveRegs := True;
+  SW_T.Memory.StopTid := 501;
+  SW_Proc := TScriptProc.Create(SW_T.Memory, SW_T);
+  SW_Eng := TDebuggerEngine.Create(SW_Proc, SW_Fake, SW_Arch);
+  { Any existing file: the engine then prepares the process, which sets the
+    raise hook the fake debug info names }
+  SW_Eng.LoadProgram(ParamStr(0));
+  SW_Eng.Attach(1);
+  SW_Eng.AttachFibreTable();
+  SW_Proc.SetCount := 0;
+end;
+
+{ An exception object of class AName in the fake memory: object, vtable,
+  typeinfo (parent at +0, class name at +16) and a Blaise string.  Returns
+  the object address. }
+function MakeExceptionObject(const AName: String): UInt64;
+var
+  Obj, VT, TI, Nm: UInt64;
+  I: Int;
+  B: Byte;
+begin
+  Obj := SW_T.AddRegion(16);
+  VT := SW_T.AddRegion(16);
+  TI := SW_T.AddRegion(32);
+  Nm := SW_T.AddRegion(64);
+  SW_T.Memory.PutU64(Obj, VT);
+  SW_T.Memory.PutU64(VT, TI);
+  SW_T.Memory.PutU64(TI, 0);
+  SW_T.Memory.PutU64(TI + 16, Nm + 8);
+  SW_T.Memory.PutU64(Nm, UInt64(Length(AName)));
+  for I := 0 to Length(AName) - 1 do
+  begin
+    B := Ord(AName[I]);
+    SW_T.Memory.WriteMemory(Nm + 8 + UInt64(I), 1, @B);
+  end;
+  Result := Obj;
+end;
+
+procedure StepWorldFree;
+begin
+  SW_Eng.Free();
+  SW_T.Free();
+end;
+
+procedure TestStepOverPark;
+var
+  Ctx0, Ctx1: UInt64;
+begin
+  WriteLn('step over a parking call: the step follows its fibre');
+
+  { next: another fibre hits the step's breakpoint first (skipped, the
+    breakpoints stay armed), then the fibre itself arrives on another OS
+    thread }
+  StepWorld(True);
+  Ctx0 := SW_T.ContextOf(0);
+  Ctx1 := SW_T.ContextOf(1);
+  SW_Proc.AddResume(STEP_L11, 777, $9000, 0, 0, 0, 0, -1, 0);
+  SW_Proc.AddResume(STEP_L12, 777, $7000, 777, Ctx0, 501, Ctx1, -1, 0);
+  Check('next: the step runs', SW_Eng.StepLine());
+  Check('next: the foreign stop was skipped, the second stop ended it',
+    SW_Proc.ResumeCalls = 2, IntToStr(SW_Proc.ResumeCalls));
+  Check('next: stopped on the OS thread the fibre moved to',
+    SW_Eng.StopThreadId() = 777, IntToStr(Int64(SW_Eng.StopThreadId())));
+  Check('next: no fibre-ended message', SW_Eng.FibreStepMessage = '');
+  Check('next: two breakpoints planted and both removed',
+    (SW_Proc.SetCount = 2) and (SW_Proc.ClearCount = 2),
+    IntToStr(SW_Proc.SetCount) + '/' + IntToStr(SW_Proc.ClearCount));
+  Check('next: the process stays paused', SW_Eng.State = dsPaused);
+  StepWorldFree();
+
+  { next: the fibre is cancelled before it returns; another fibre hits the
+    breakpoint }
+  StepWorld(True);
+  SW_Proc.AddResume(STEP_L11, 777, $9000, 0, 0, 0, 0, 0, FIBRE_STATE_CANCELLED);
+  Check('cancelled: the step ends with True', SW_Eng.StepLine());
+  Check('cancelled: it did not wait for a breakpoint that cannot fire',
+    SW_Proc.ResumeCalls = 1, IntToStr(SW_Proc.ResumeCalls));
+  Check('cancelled: the message names the fibre',
+    Pos('fibre 100', SW_Eng.FibreStepMessage) >= 0, SW_Eng.FibreStepMessage);
+  Check('cancelled: the step breakpoints are removed', SW_Proc.ClearCount = 2);
+  Check('cancelled: stopped where the other fibre was', SW_Eng.StopThreadId() = 777);
+  StepWorldFree();
+
+  { next: the fibre finished (done) }
+  StepWorld(True);
+  SW_Proc.AddResume(STEP_L11, 777, $9000, 0, 0, 0, 0, 0, FIBRE_STATE_DONE);
+  Check('done: the step ends', SW_Eng.StepLine());
+  Check('done: message set', SW_Eng.FibreStepMessage <> '');
+  StepWorldFree();
+
+  { The park itself: the stop thread (501) is switched to another fibre
+    while the call is parked, which hits the step's breakpoint (skipped);
+    the fibre then resumes on the same thread }
+  StepWorld(True);
+  Ctx0 := SW_T.ContextOf(0);
+  Ctx1 := SW_T.ContextOf(1);
+  SW_Proc.AddResume(STEP_L11, 501, $9000, 501, Ctx1, 777, Ctx0, -1, 0);
+  SW_Proc.AddResume(STEP_L12, 501, $7000, 501, Ctx0, 777, Ctx1, -1, 0);
+  Check('park: the step runs', SW_Eng.StepLine());
+  Check('park: the stop in the other fibre on the same thread was skipped',
+    SW_Proc.ResumeCalls = 2, IntToStr(SW_Proc.ResumeCalls));
+  Check('park: ended on the original thread', SW_Eng.StopThreadId() = 501);
+  StepWorldFree();
+
+  { The followed fibre is cancelled: the cancellation raise reaches the raise
+    hook on the thread that runs it }
+  StepWorld(True);
+  SW_Arch.Arg0 := MakeExceptionObject('EFiberCancelled');
+  SW_Proc.AddResume(STEP_RAISE, 501, $7000, 0, 0, 0, 0, -1, 0);
+  Check('raise cancel, own fibre: the step ends', SW_Eng.StepLine());
+  Check('raise cancel, own fibre: message',
+    Pos('fibre 100', SW_Eng.FibreStepMessage) >= 0, SW_Eng.FibreStepMessage);
+  Check('raise cancel, own fibre: one resume, breakpoints removed',
+    (SW_Proc.ResumeCalls = 1) and (SW_Proc.ClearCount = 2));
+  StepWorldFree();
+
+  { Another fibre's cancellation is skipped; the step goes on }
+  StepWorld(True);
+  SW_Arch.Arg0 := MakeExceptionObject('EFiberCancelled');
+  SW_Proc.AddResume(STEP_RAISE, 777, $9000, 0, 0, 0, 0, -1, 0);
+  SW_Proc.AddResume(STEP_L11, 501, $7000, 0, 0, 0, 0, -1, 0);
+  Check('raise cancel, other fibre: the step runs', SW_Eng.StepLine());
+  Check('raise cancel, other fibre: skipped, then the step arrived',
+    (SW_Proc.ResumeCalls = 2) and (SW_Eng.FibreStepMessage = ''),
+    IntToStr(SW_Proc.ResumeCalls));
+  StepWorldFree();
+
+  { Another fibre's ordinary exception ends the step, as without fibres }
+  StepWorld(True);
+  SW_Arch.Arg0 := MakeExceptionObject('EInvalidOp');
+  SW_Proc.AddResume(STEP_RAISE, 777, $9000, 0, 0, 0, 0, -1, 0);
+  Check('raise other: the step runs', SW_Eng.StepLine());
+  Check('raise other: it ends the step', (SW_Proc.ResumeCalls = 1) and
+    (SW_Eng.FibreStepMessage = ''));
+  StepWorldFree();
+
+  { With catchcancel on, a cancellation raise is an ordinary stop }
+  StepWorld(True);
+  SW_Eng.BreakOnFiberCancel := True;
+  SW_Arch.Arg0 := MakeExceptionObject('EFiberCancelled');
+  SW_Proc.AddResume(STEP_RAISE, 501, $7000, 0, 0, 0, 0, -1, 0);
+  Check('catchcancel: the step runs', SW_Eng.StepLine());
+  Check('catchcancel: the raise ends the step without the fibre message',
+    (SW_Proc.ResumeCalls = 1) and (SW_Eng.FibreStepMessage = ''));
+  StepWorldFree();
+
+  { A stop that is not the step's (a pause, a user breakpoint) when the
+    fibre has already gone }
+  StepWorld(True);
+  SW_Proc.AddResume($5050, 777, $9000, 0, 0, 0, 0, 0, FIBRE_STATE_DONE);
+  Check('other stop, fibre gone: the step runs', SW_Eng.StepLine());
+  Check('other stop, fibre gone: message', SW_Eng.FibreStepMessage <> '');
+  StepWorldFree();
+
+  { No table: today's behaviour, the first stop at a step breakpoint ends
+    the step, whichever thread it is on }
+  StepWorld(False);
+  SW_Proc.AddResume(STEP_L11, 777, $9000, 0, 0, 0, 0, -1, 0);
+  Check('no table: the step runs', SW_Eng.StepLine());
+  Check('no table: the first stop ends the step',
+    SW_Proc.ResumeCalls = 1, IntToStr(SW_Proc.ResumeCalls));
+  Check('no table: no message', SW_Eng.FibreStepMessage = '');
+  StepWorldFree();
+
+  { A stop that is not at a step breakpoint ends the step (a user
+    breakpoint in another fibre) }
+  StepWorld(True);
+  SW_Proc.AddResume($5050, 777, $9000, 0, 0, 0, 0, -1, 0);
+  Check('other stop: the step runs', SW_Eng.StepLine());
+  Check('other stop: it ends the step', SW_Proc.ResumeCalls = 1);
+  StepWorldFree();
+
+  { Process exits during the step }
+  StepWorld(True);
+  Check('exit: the step returns True', SW_Eng.StepLine());
+  Check('exit: the engine is terminated', SW_Eng.State = dsTerminated);
+  StepWorldFree();
+
+  { step out: return address in the caller }
+  StepWorld(True);
+  Ctx0 := SW_T.ContextOf(0);
+  Ctx1 := SW_T.ContextOf(1);
+  SW_Arch.RetAddr := $5105;
+  SW_Proc.AddResume($5105, 777, $9000, 0, 0, 0, 0, -1, 0);
+  SW_Proc.AddResume($5105, 777, $7000, 777, Ctx0, 501, Ctx1, -1, 0);
+  Check('step out: the step runs', SW_Eng.StepOut());
+  Check('step out: skipped the other fibre, stopped in its own',
+    SW_Proc.ResumeCalls = 2, IntToStr(SW_Proc.ResumeCalls));
+  Check('step out: on the OS thread the fibre moved to', SW_Eng.StopThreadId() = 777);
+  Check('step out: breakpoint removed', SW_Proc.ClearCount = 1);
+  StepWorldFree();
+
+  StepWorld(True);
+  SW_Arch.RetAddr := $5105;
+  SW_Proc.AddResume($5105, 777, $9000, 0, 0, 0, 0, 0, FIBRE_STATE_CANCELLED);
+  Check('step out, cancelled: the step ends', SW_Eng.StepOut());
+  Check('step out, cancelled: message', Pos('fibre 100', SW_Eng.FibreStepMessage) >= 0);
+  StepWorldFree();
+
+  StepWorld(False);
+  SW_Arch.RetAddr := $5105;
+  SW_Proc.AddResume($5105, 777, $9000, 0, 0, 0, 0, -1, 0);
+  Check('step out, no table: first stop ends it', SW_Eng.StepOut() and
+    (SW_Proc.ResumeCalls = 1));
+  StepWorldFree();
+
+  { step into a call without debug info (run to its return address, a
+    breakpoint on the return address that fires only in this fibre) }
+  StepWorld(True);
+  Ctx0 := SW_T.ContextOf(0);
+  Ctx1 := SW_T.ContextOf(1);
+  SW_Arch.CallRet := STEP_L10 + 8;
+  SW_Arch.CallSP := $6FF8;
+  SW_Proc.AddStep($6000, $6FF0);
+  SW_Proc.AddStep(STEP_L12, $7000);
+  SW_Proc.AddResume(STEP_L10 + 8, 777, $9000, 0, 0, 0, 0, -1, 0);
+  SW_Proc.AddResume(STEP_L10 + 8, 777, $7000, 777, Ctx0, 501, Ctx1, -1, 0);
+  Check('step into: the step runs', SW_Eng.StepInto());
+  Check('step into: the call ran to its return, skipping the other fibre',
+    SW_Proc.ResumeCalls = 2, IntToStr(SW_Proc.ResumeCalls));
+  Check('step into: both single steps taken', SW_Proc.SPos = 2);
+  Check('step into: the return breakpoint removed', SW_Proc.ClearCount = 1);
+  StepWorldFree();
+
+  StepWorld(False);
+  SW_Arch.CallRet := STEP_L10 + 8;
+  SW_Arch.CallSP := $6FF8;
+  SW_Proc.AddStep($6000, $6FF0);
+  SW_Proc.AddStep(STEP_L12, $7000);
+  SW_Proc.AddResume(STEP_L10 + 8, 777, $7000, 0, 0, 0, 0, -1, 0);
+  Check('step into, no table: the step runs', SW_Eng.StepInto());
+  Check('step into, no table: one resume', SW_Proc.ResumeCalls = 1);
+  StepWorldFree();
+
+  StepWorld(True);
+  SW_Arch.CallRet := STEP_L10 + 8;
+  SW_Arch.CallSP := $6FF8;
+  SW_Proc.AddStep($6000, $6FF0);
+  SW_Proc.AddResume(STEP_L10 + 8, 777, $9000, 0, 0, 0, 0, 0, FIBRE_STATE_CANCELLED);
+  Check('step into, cancelled: the step ends', SW_Eng.StepInto());
+  Check('step into, cancelled: message', Pos('fibre 100', SW_Eng.FibreStepMessage) >= 0);
+  Check('step into, cancelled: stopped, not terminated', SW_Eng.State = dsPaused);
+  StepWorldFree();
+end;
+
 procedure TestEngineStack;
 const
   FN_A = $5000;       { Worker: where a parked fibre resumes }
@@ -938,6 +1528,7 @@ begin
   TestInvalidate();
   TestFibreLocal();
   TestEngineStack();
+  TestStepOverPark();
   WriteLn();
   WriteLn(Passed, ' passed, ', Failed, ' failed');
   if Failed > 0 then
