@@ -1561,8 +1561,8 @@ begin
   Check('SetWatch arms a fibre-local variable', SW_Eng.SetWatch('Counter', wtWrite));
   Check('warning names the fibre', Pos('fibre 100', SW_Eng.WatchWarning) >= 0,
     SW_Eng.WatchWarning);
-  Check('warning says the original OS thread only',
-    Pos('original OS thread only', SW_Eng.WatchWarning) >= 0);
+  Check('warning says the watch covers only the threads it was armed on',
+    Pos('watches only the threads it was armed on', SW_Eng.WatchWarning) >= 0);
 
   { A watch elsewhere: armed, no warning, and the warning is cleared }
   SW_Fake.Known := MakeFibreVar('Counter', 0, 0);
