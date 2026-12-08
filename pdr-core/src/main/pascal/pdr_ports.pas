@@ -229,7 +229,7 @@ type
     TypeID: TTypeID;
     Address: UInt64;
     LocationExpr: Byte;      // For stack-based: 0=global, 1=RBP-relative, 5=open-array
-    LocationData: Int32;   // For stack-based: RBP offset
+    LocationData: Int64;   // For stack-based: RBP offset.  For LocationExpr 6 (fibre-local): the slid link-time address in the TLS template (see FindFibreTableLocator)
     CompanionData: Int32;  // Open-array (LocationExpr=5): companion _high slot RBP offset
     CompanionAddr: UInt64;    // Open-array: resolved absolute address of the _high slot
     IsParameter: Boolean;    // A routine's parameter (a local of its scope otherwise)

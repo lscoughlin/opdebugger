@@ -138,6 +138,12 @@ type
       has been loaded; the address is slide-adjusted in SetSlide. }
     FRuntimeHelperAddr: array[TRuntimeHelperKind] of UInt64;
     FRuntimeHelperSet: array[TRuntimeHelperKind] of Boolean;
+    { Table locator (recFibreTable).  The first record with a known
+      LocatorVersion wins; FLocatorSet is True once one has been loaded.
+      The four addresses are slide-adjusted in SetSlide (a zero address
+      means absent and is left at zero). }
+    FLocator: TFibreTableLocator;
+    FLocatorSet: Boolean;
     FLoaded: Boolean;
     FSlide: UInt64;
 
@@ -438,6 +444,10 @@ begin
   FillByte(FRuntimeHelperAddr, SizeOf(FRuntimeHelperAddr), 0);
   FillByte(FRuntimeHelperSet, SizeOf(FRuntimeHelperSet), 0);
 
+  // Reset the table locator
+  FillByte(FLocator, SizeOf(FLocator), 0);
+  FLocatorSet := False;
+
   SetLength(FCollisionRemap, 0);
   FCollisionCount := 0;
 
@@ -670,6 +680,8 @@ var
   UnwindRules: TUnwindRuleArray;
   PUnwind: PUnwindInfoEntry;
   DefRuntimeHelper: TDefRuntimeHelper;
+  DefGlobalVarEx: TDefGlobalVarEx;
+  DefFibreTable: TDefFibreTable;
   ConstBytes: TBytes;
   ConstName: String;
   NewIdx: Int;
@@ -960,6 +972,43 @@ begin
             // Store with mangled name for lookup (since OPDF has mangled names)
             FVariables.Add(VarName, PVar);
           end;
+        end;
+
+      recGlobalVarEx:
+        begin
+          { A global with a location expression (a fibre-local threadvar is
+            LocationExpr 6).  The address is 0: the location is the
+            LocationData, which SetSlide slides for kind 6. }
+          if FReader.ReadGlobalVarEx(DefGlobalVarEx, VarName) then
+          begin
+            New(PVar);
+            PVar^.Name := VarName;
+            PVar^.TypeID := DefGlobalVarEx.TypeID;
+            PVar^.Address := 0;
+            PVar^.LocationExpr := DefGlobalVarEx.LocationExpr;
+            PVar^.LocationData := Int64(DefGlobalVarEx.LocationData);
+            PVar^.CompanionData := 0;
+            PVar^.CompanionAddr := 0;
+            PVar^.IsParameter := False;
+            FVariables.Add(VarName, PVar);
+          end;
+        end;
+
+      recFibreTable:
+        begin
+          { The first locator with a version this reader knows wins; a record
+            of another version is ignored. }
+          if not FLocatorSet then
+            if FReader.ReadFibreTable(DefFibreTable) then
+              if DefFibreTable.LocatorVersion = FIBRE_TABLE_LOCATOR_VERSION then
+              begin
+                FLocator.LocatorVersion := DefFibreTable.LocatorVersion;
+                FLocator.FibreTableAddr := DefFibreTable.FibreTableAddr;
+                FLocator.ThreadTableAddr := DefFibreTable.ThreadTableAddr;
+                FLocator.SwitchRoutineAddr := DefFibreTable.SwitchRoutineAddr;
+                FLocator.TlsTemplateAddr := DefFibreTable.TlsTemplateAddr;
+                FLocatorSet := True;
+              end;
         end;
 
       recLineInfo:
@@ -2110,8 +2159,28 @@ begin
   for I := 0 to FVariables.Count - 1 do
   begin
     PVar := PVariableInfo(FVariables.Items[I]);
-    if (PVar <> nil) and (PVar^.LocationExpr = 0) then
-      PVar^.Address := PVar^.Address + Delta;
+    if PVar <> nil then
+    begin
+      if PVar^.LocationExpr = 0 then
+        PVar^.Address := PVar^.Address + Delta
+      else if PVar^.LocationExpr = LOC_FIBRE_LOCAL then
+        { a link-time TLS address: slid like the table locator's addresses,
+          so LocationData - TlsTemplateAddr stays slide-independent }
+        PVar^.LocationData := Int64(UInt64(PVar^.LocationData) + Delta);
+    end;
+  end;
+
+  { Adjust the table locator (a zero address means absent and stays zero) }
+  if FLocatorSet then
+  begin
+    if FLocator.FibreTableAddr <> 0 then
+      FLocator.FibreTableAddr := FLocator.FibreTableAddr + Delta;
+    if FLocator.ThreadTableAddr <> 0 then
+      FLocator.ThreadTableAddr := FLocator.ThreadTableAddr + Delta;
+    if FLocator.SwitchRoutineAddr <> 0 then
+      FLocator.SwitchRoutineAddr := FLocator.SwitchRoutineAddr + Delta;
+    if FLocator.TlsTemplateAddr <> 0 then
+      FLocator.TlsTemplateAddr := FLocator.TlsTemplateAddr + Delta;
   end;
 
   { Adjust all unwind info addresses }
@@ -2198,11 +2267,17 @@ begin
     Address := FRuntimeHelperAddr[Kind];
 end;
 
-{ Stub: no locator is stored yet.  Replaced by card E2. }
+{ Returns the recFibreTable locator of the loaded binary, with the load slide
+  applied to every non-zero address (TlsTemplateAddr included).  False, and a
+  zeroed Locator, when nothing is loaded or the binary has no locator record
+  of a known version.  Never raises. }
 function TOPDFReaderAdapter.FindFibreTableLocator(
   out Locator: TFibreTableLocator): Boolean;
 begin
-  Result := False;
+  FillByte(Locator, SizeOf(Locator), 0);
+  Result := FLoaded and FLocatorSet;
+  if Result then
+    Locator := FLocator;
 end;
 
 end.

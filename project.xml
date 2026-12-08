@@ -30,5 +30,6 @@
     <module>tests/dap-adapter</module>
     <module>tests/opdf-reader</module>
     <module>tests/fibre-table</module>
+    <module>tests/opdf-adapter</module>
   </modules>
 </project>
