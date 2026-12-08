@@ -7,7 +7,9 @@
 
   Wires the platform process controller, the OPDF reader and the
   architecture adapter to a TDebuggerEngine (as pdr-cli does) and maps
-  IDebugBackend onto it.
+  IDebugBackend onto it.  The fibre table is the engine's reader, so the
+  DAP side and the engine share one table reader; fibre selection and the
+  stop thread come from the engine too.
 }
 unit dap_engine_backend;
 
@@ -15,7 +17,7 @@ interface
 
 uses
   Classes, SysUtils,
-  pdr_ports, pdr_fibres, pdr_engine, pdr_platform, pdr_arch_adapters,
+  pdr_ports, pdr_engine, pdr_platform, pdr_arch_adapters,
   pdr_opdf_adapter, dap_backend;
 
 type
@@ -30,9 +32,6 @@ type
     FRunning: Boolean;
     FPauseRequested: Boolean;
     FCatchExceptions: Boolean;
-    { The fibre table reader, made on the first FibreTable call after
-      Launch; nil when the program has no table. }
-    FTable: TFibreTableReader;
     procedure SetRunning(ARunning: Boolean);
     function StopAfter(AOk: Boolean; AStepping: Boolean): TStopInfo;
   public
@@ -54,6 +53,9 @@ type
     procedure Pause;
     procedure SetCatchExceptions(ACatch: Boolean);
     function FibreTable: IFibreTable;
+    function SelectFibre(AId: UInt64): Boolean;
+    function SelectedFibreId: UInt64;
+    function StopThreadId: UInt64;
   end;
 
 implementation
@@ -68,7 +70,6 @@ end;
 
 destructor TEngineBackend.Destroy;
 begin
-  FTable.Free();
   FLock.Free();
   FEngine.Free();
   inherited Destroy();
@@ -89,8 +90,6 @@ begin
     AError := 'no such working directory: ' + ACwd;
     Exit;
   end;
-  FTable.Free();
-  FTable := nil;
   FController := CreatePlatformController(False);
   FReader := TOPDFReaderAdapter.Create();
   FArch := CreateArchAdapter(FController.GetCpuArch(), FController);
@@ -254,26 +253,38 @@ begin
   FLock.Enter();
   FRunning := ARunning;
   FLock.Leave();
-  { Every run or stop changes the fibre table, so cached reads are dropped }
-  if FTable <> nil then
-    FTable.Invalidate();
+  { Every run or stop changes the fibre table, so cached reads are dropped.
+    The engine's reader is the only one; it also drops its reads on resume. }
+  if (FEngine <> nil) and (FEngine.FibreTable() <> nil) then
+    FEngine.FibreTable().Invalidate();
 end;
 
 function TEngineBackend.FibreTable: IFibreTable;
-var
-  Loc: TFibreTableLocator;
 begin
   Result := nil;
-  if (FController = nil) or (FReader = nil) then
-    Exit;
-  if FTable = nil then
-  begin
-    if not FReader.FindFibreTableLocator(Loc) then
-      Exit;
-    FTable := TFibreTableReader.Create();
-    FTable.Attach(FController, Loc);
-  end;
-  Result := FTable;
+  if FEngine <> nil then
+    Result := FEngine.FibreTable();
+end;
+
+function TEngineBackend.SelectFibre(AId: UInt64): Boolean;
+begin
+  Result := False;
+  if (FEngine <> nil) and (FEngine.State = dsPaused) then
+    Result := FEngine.SelectFibre(AId);
+end;
+
+function TEngineBackend.SelectedFibreId: UInt64;
+begin
+  Result := 0;
+  if FEngine <> nil then
+    Result := FEngine.SelectedFibreId;
+end;
+
+function TEngineBackend.StopThreadId: UInt64;
+begin
+  Result := 0;
+  if FEngine <> nil then
+    Result := FEngine.StopThreadId();
 end;
 
 procedure TEngineBackend.Pause;
