@@ -67,6 +67,7 @@ type
     FRaiseIsBlaise: Boolean;          // FRaiseBreakpointAddr is Blaise's _Raise (rhkRaise)
     FRunErrorBreakpointAddr: UInt64;  // Address of Blaise's _RuntimeError (0 = not set)
     FCatchExceptions: Boolean;        // Break on raise (default: True)
+    FBreakOnFiberCancel: Boolean;     // Also break on EFiberCancelled raises (default: False)
     FLastException: TExceptionInfo;  // Cleared on each Run/Continue/Step; set in HandleExceptionBreakpoint
     FSourceCache: TDictionary<String, TStringList>;  // file path -> its lines
     FSelectedFrameIndex: Int;
@@ -82,6 +83,9 @@ type
     { Blaise's _Raise(Obj): the class from its typeinfo, the message when
       the class descends from Exception. }
     procedure HandleBlaiseRaise;
+    { True when the object at the Blaise _Raise is an EFiberCancelled or a
+      descendant: the class names on its typeinfo parent chain are compared. }
+    function RaisedIsFiberCancel: Boolean;
     { Blaise's _RuntimeError(ACode, AMsg): the code and the message. }
     procedure HandleRuntimeErrorBreakpoint;
     { True when AAddr is the entry of a hook pdr stops at before its
@@ -204,6 +208,10 @@ type
     property BinaryPath: String read FBinaryPath;
     property AttachedPID: Int read FAttachedPID;
     property CatchExceptions: Boolean read FCatchExceptions write FCatchExceptions;
+    { When False (the default), a raise of EFiberCancelled or a descendant does
+      not stop even while CatchExceptions is on: a cancelled fibre unwinds by
+      design.  Blaise programs only. }
+    property BreakOnFiberCancel: Boolean read FBreakOnFiberCancel write FBreakOnFiberCancel;
     { Exception info from the last HandleExceptionBreakpoint call.
       IsValid=False if the last stop was not an exception. Cleared at Run/Continue/Step. }
     property LastException: TExceptionInfo read FLastException;
@@ -227,6 +235,7 @@ begin
   SetLength(FBreakpoints, 0);
   FRaiseBreakpointAddr := 0;
   FCatchExceptions := True;
+  FBreakOnFiberCancel := False;
   FSourceCache := TDictionary<String, TStringList>.Create();
   FSelectedFrameIndex := 0;
   FFrameCacheValid := False;
@@ -559,7 +568,8 @@ begin
     BpAddr := FProcessController.GetLastBreakpointAddress();
     if (FRaiseBreakpointAddr <> 0) and (BpAddr = FRaiseBreakpointAddr) then
     begin
-      if FCatchExceptions then
+      if FCatchExceptions and
+         ((not FRaiseIsBlaise) or FBreakOnFiberCancel or not RaisedIsFiberCancel()) then
       begin
         HandleExceptionBreakpoint();
         Result := True;
@@ -567,9 +577,13 @@ begin
       end
       else
       begin
-        { Exception catching disabled — silently resume }
+        { Exception catching disabled, or a fibre cancellation not wanted
+          (BreakOnFiberCancel) — silently resume }
         if gVerbose then
-          WriteLn(StdErr, '[DEBUG] Exception raised but catching disabled — continuing');
+          if FCatchExceptions then
+            WriteLn(StdErr, '[DEBUG] EFiberCancelled raised, not breaking — continuing')
+          else
+            WriteLn(StdErr, '[DEBUG] Exception raised but catching disabled — continuing');
         ConditionMet := False;
       end;
     end;
@@ -1576,6 +1590,36 @@ begin
     FLastException.SourceLine := 0;
   end;
 
+end;
+
+function TDebuggerEngine.RaisedIsFiberCancel: Boolean;
+const
+  { typeinfo layout as in HandleBlaiseRaise: parent at +0, class name at +16 }
+  TI_PARENT = 0;
+  TI_CLASSNAME = 16;
+  MAX_DEPTH = 64;
+var
+  Regs: TRegisters;
+  ObjPtr, VTable, TI, NamePtr: UInt64;
+  Depth: Int;
+begin
+  Result := False;
+  if not FProcessController.GetRegisters(Regs) then
+    Exit;
+  if not FArchAdapter.GetArgument(Regs, 0, ObjPtr) then
+    Exit;
+  if (ObjPtr = 0) or not ReadWord(ObjPtr, VTable) or not ReadWord(VTable, TI) then
+    Exit;
+  Depth := 0;
+  while (TI <> 0) and (Depth < MAX_DEPTH) and not Result do
+  begin
+    if ReadWord(TI + TI_CLASSNAME, NamePtr) and (NamePtr <> 0) and
+       (ReadBlaiseString(NamePtr) = 'EFiberCancelled') then
+      Result := True
+    else if not ReadWord(TI + TI_PARENT, TI) then
+      TI := 0;
+    Inc(Depth);
+  end;
 end;
 
 function TDebuggerEngine.ReadWord(AAddr: UInt64; out AValue: UInt64): Boolean;

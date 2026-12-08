@@ -684,6 +684,18 @@ The `ResolveTypeCollision` safety net allocates a synthetic TypeID from the `$80
 * The debugger's deduplication logic is greatly simplified: same TypeID + same name = skip (common case); same TypeID + different name = hash collision (allocate synthetic ID).
 * No OPDF version bump required — the format is pre-release and all binaries are recompiled.
 
+== Break on Raise and Fibre Cancellation
+
+=== Decision: Skip EFiberCancelled by Default
+
+A fibre that is cancelled unwinds by raising `EFiberCancelled` (from `async.fibers`) at its suspension point, so cleanup runs. That raise is normal control flow, not a fault, so `CatchExceptions` (the `catch` / `nocatch` commands) does not stop on it by default. A raise of `EFiberCancelled` or of any descendant is ignored while `BreakOnFiberCancel` is False. Ordinary exceptions still stop.
+
+The check reads the raised object's class name and walks its typeinfo parent chain, the same layout `HandleBlaiseRaise` uses for the `Exception` test. It applies to Blaise programs only (the `_Raise` hook). The `catchcancel` and `nocatchcancel` commands turn the setting on and off; the setting does not change `catch` / `nocatch`.
+
+**Trade-offs**:
+
+* Turning `catchcancel` on stops at every cancellation, including the ones a program handles on purpose. Use it when the cancellation itself is the bug being chased.
+
 == Platform Support Matrix
 
 [cols="1,1,1,2,1"]
