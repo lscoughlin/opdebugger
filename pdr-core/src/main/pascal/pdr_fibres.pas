@@ -34,7 +34,11 @@
   writes both tables and their slot contexts into a memory buffer in the
   real layout, and an IProcessController that serves that buffer and
   counts its reads.  Other pdr cards use them to test without a running
-  Blaise program.  They are not used by pdr itself.
+  Blaise program.  They are not used by pdr itself.  TFakeProcessMemory also
+  serves a register set (Regs, HaveRegs) and a stop thread id (StopTid),
+  and can be made to accept Attach (AttachOk) so an engine can be put in
+  its paused state over it; TFakeFibreTable adds stack regions and stack
+  bounds (AddRegion, SetStack) for call stack tests.
 }
 unit pdr_fibres;
 
@@ -127,6 +131,14 @@ type
     Base: UInt64;
     Data: array of Byte;
     ReadCount: Int;
+    { What GetRegisters returns (HaveRegs False: it fails) and what
+      GetStopThreadId returns }
+    Regs: TRegisters;
+    HaveRegs: Boolean;
+    StopTid: UInt64;
+    { Attach and Detach succeed when this is True (an engine can then be
+      put in its paused state over this fake) }
+    AttachOk: Boolean;
     constructor Create(ABase: UInt64; ASize: Int);
     function Launch(const BinaryPath: String): Boolean;
     function Attach(PID: Int): Boolean;
@@ -137,8 +149,8 @@ type
     function WriteMemory(Address: UInt64; Size: UInt32; Buffer: Pointer): Boolean;
     function GetCpuArch(): TCpuArch;
     function KillProcess(): Boolean;
-    function GetRegisters(out Regs: TRegisters): Boolean;
-    function SetRegisters(const Regs: TRegisters): Boolean;
+    function GetRegisters(out ARegs: TRegisters): Boolean;
+    function SetRegisters(const ARegs: TRegisters): Boolean;
     function SetBreakpoint(Address: UInt64): Boolean;
     function RemoveBreakpoint(Address: UInt64): Boolean;
     function GetCurrentAddress: UInt64;
@@ -155,6 +167,7 @@ type
     function SendInterrupt: Boolean;
     function GetLoadBase(const BinaryPath: String): UInt64;
     function GetTLSBase: UInt64;
+    function GetStopThreadId: UInt64;
     { Plain buffer access by address (no read counting) }
     procedure PutU64(Address: UInt64; Value: UInt64);
     procedure PutU32(Address: UInt64; Value: UInt32);
@@ -191,6 +204,8 @@ type
       const Name: String): Int;
     procedure SetSaved(Index: Int; SP, PC, FP: UInt64);
     procedure SetThreads(Index: Int; Cur, Last, Bound: UInt64);
+    { The entry's stack base and size }
+    procedure SetStack(Index: Int; Base: UInt64; Size: Int64);
     procedure SetState(Index: Int; State: UInt32);
     procedure SetGen(Index: Int; Gen: UInt64);
     { The entry's context header address / slot block address }
@@ -204,6 +219,9 @@ type
     procedure BreakMagic;
     procedure SetEntryCount(N: Int64);
     procedure SetEntrySize(N: UInt32);
+    { Append a zeroed region of Size bytes to the buffer and return its
+      address (for stacks and other memory a test needs beside the table) }
+    function AddRegion(Size: Int): UInt64;
     { The locator for this table (addresses as the reader takes them) }
     function Locator: TFibreTableLocator;
   end;
@@ -588,12 +606,12 @@ end;
 
 function TFakeProcessMemory.Attach(PID: Int): Boolean;
 begin
-  Result := False;
+  Result := AttachOk;
 end;
 
 function TFakeProcessMemory.Detach: Boolean;
 begin
-  Result := False;
+  Result := AttachOk;
 end;
 
 function TFakeProcessMemory.Resume: Boolean;
@@ -655,12 +673,13 @@ begin
   Result := False;
 end;
 
-function TFakeProcessMemory.GetRegisters(out Regs: TRegisters): Boolean;
+function TFakeProcessMemory.GetRegisters(out ARegs: TRegisters): Boolean;
 begin
-  Result := False;
+  ARegs := Regs;
+  Result := HaveRegs;
 end;
 
-function TFakeProcessMemory.SetRegisters(const Regs: TRegisters): Boolean;
+function TFakeProcessMemory.SetRegisters(const ARegs: TRegisters): Boolean;
 begin
   Result := False;
 end;
@@ -736,6 +755,11 @@ end;
 function TFakeProcessMemory.GetTLSBase: UInt64;
 begin
   Result := 0;
+end;
+
+function TFakeProcessMemory.GetStopThreadId: UInt64;
+begin
+  Result := StopTid;
 end;
 
 procedure TFakeProcessMemory.PutU64(Address: UInt64; Value: UInt64);
@@ -896,6 +920,15 @@ begin
   Memory.PutU64(E + 40, FP);
 end;
 
+procedure TFakeFibreTable.SetStack(Index: Int; Base: UInt64; Size: Int64);
+var
+  E: UInt64;
+begin
+  E := FFibreEntries + UInt64(Index) * FIBRE_ENTRY_SIZE;
+  Memory.PutU64(E + 96, Base);
+  Memory.PutU64(E + 104, UInt64(Size));
+end;
+
 procedure TFakeFibreTable.SetThreads(Index: Int; Cur, Last, Bound: UInt64);
 var
   E: UInt64;
@@ -962,6 +995,15 @@ end;
 procedure TFakeFibreTable.SetEntrySize(N: UInt32);
 begin
   Memory.PutU32(FFibreHdr + 16, N);
+end;
+
+function TFakeFibreTable.AddRegion(Size: Int): UInt64;
+var
+  Old: Int;
+begin
+  Old := Length(Memory.Data);
+  SetLength(Memory.Data, Old + Size);
+  Result := UInt64(FAKE_BASE + Old);
 end;
 
 function TFakeFibreTable.Locator: TFibreTableLocator;

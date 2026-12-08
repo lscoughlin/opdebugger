@@ -143,6 +143,7 @@ type
     function SendInterrupt: Boolean;
     function GetLoadBase(const BinaryPath: String): UInt64;
     function GetTLSBase: UInt64;
+    function GetStopThreadId: UInt64;
 
     property PID: Int read FPID;
     property IsAttached: Boolean read FAttached;
@@ -4012,6 +4013,30 @@ begin
 end;
 
 {$ENDIF}{$ENDIF} { CPU }
+
+{ The Mach thread_info call, under its own name (the AArch64 section declares thread_info too) }
+function mach_thread_identifier(target_act: UInt32; flavor: Int32;
+  thread_info_out: Pointer; var thread_info_outCnt: UInt32): Int32;
+  cdecl; external 'c' name 'thread_info';
+
+{ The 64-bit unique id of the current thread (THREAD_IDENTIFIER_INFO's
+  thread_id, the value pthread_threadid_np returns), which the runtime
+  publishes in its per-thread table.  0 when the kernel does not answer. }
+function TMacOSMachAdapter.GetStopThreadId: UInt64;
+const
+  THREAD_IDENTIFIER_INFO = 4;
+var
+  Info: array[0..2] of UInt64;   // thread_id, thread_handle, dispatch_qaddr
+  Count: UInt32;
+begin
+  Result := 0;
+  if FThreadPort = 0 then
+    Exit;
+  Info[0] := 0;
+  Count := 6;                    // in 32-bit words
+  if mach_thread_identifier(FThreadPort, THREAD_IDENTIFIER_INFO, @Info[0], Count) = 0 then
+    Result := Info[0];
+end;
 
 { The debuggee runs natively, so its instruction set is the one this adapter
   is built for }

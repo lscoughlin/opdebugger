@@ -145,6 +145,7 @@ type
       BinaryPath. Returns 0 if not found or on error. }
     function GetLoadBase(const BinaryPath: String): UInt64;
     function GetTLSBase: UInt64;
+    function GetStopThreadId: UInt64;
 
     property PID: Int read FPID;
     property IsAttached: Boolean read FAttached;
@@ -2343,6 +2344,16 @@ begin
     Pointer(UInt64(FS_BASE_OFFSET)), nil));
   if gVerbose then
     WriteLn(StdErr, '[DEBUG] TLS base (fs_base): $', IntToHex(Result, 16));
+end;
+
+{ The kernel thread id (gettid) of the thread registers, steps and resumes
+  act on; the runtime publishes the same id in its per-thread table. }
+function TLinuxPtraceAdapter.GetStopThreadId: UInt64;
+begin
+  if (FPID <= 0) or (FTid <= 0) then
+    Result := 0
+  else
+    Result := UInt64(FTid);
 end;
 
 {$ENDIF} { LINUX }
