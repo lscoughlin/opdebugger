@@ -909,6 +909,11 @@ begin
   Launch(S, ', "threadCap": 10');
   S.Handle(Req('threads', ''));
   CheckEquals('15', IntToStr(ThreadsArray(C).Count), 'threads: threadCap 10');
+  { the page size of pdrFibres defaults to the cap }
+  S.Handle(Req('pdrFibres', '{"state": "ready"}'));
+  M := C.Find('response', 'pdrFibres');
+  CheckEquals('10', IntToStr(M.Objects['body'].Integers['limit']), 'pdrFibres: default limit is threadCap');
+  CheckEquals('10', IntToStr(TJSONArray(M.Objects['body'].Find('fibres')).Count), 'pdrFibres: default page size is threadCap');
 
   { pdrFibres: state filter, offset and limit }
   S.Handle(Req('pdrFibres', '{"state": "blocked"}'));

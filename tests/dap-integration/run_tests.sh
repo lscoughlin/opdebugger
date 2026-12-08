@@ -39,3 +39,13 @@ SCOPES_SOURCE="$PROJECT_ROOT/tests/integration-blaise/test_42_step_into_managed.
     --backend native --debug-opdf --unit-path "$STDLIB_UNITS" > "$WORK/compile-scopes.log" 2>&1 \
     || { cat "$WORK/compile-scopes.log"; exit 1; }
 python3 -I "$SCRIPT_DIR/dap_scopes_test.py" "$ADAPTER" "$WORK/test_42_step_into_managed" "$SCOPES_SOURCE"
+
+# Fibres as threads: a parked fibre's stack and threadvar, the threads list
+# against a thread cap, and the fibre a foreign thread and a TThread show.
+FIBRE_PROGRAMS="$SCRIPT_DIR/programs"
+for PROGRAM in dap_parked_fibre dap_http_fibres dap_foreign_thread; do
+    "$BLAISE" --source "$FIBRE_PROGRAMS/$PROGRAM.pas" --output "$WORK/$PROGRAM" \
+        --backend native --debug-opdf --unit-path "$STDLIB_UNITS" > "$WORK/compile-$PROGRAM.log" 2>&1 \
+        || { cat "$WORK/compile-$PROGRAM.log"; exit 1; }
+done
+python3 -I "$SCRIPT_DIR/dap_fibres_test.py" "$ADAPTER" "$WORK" "$FIBRE_PROGRAMS"

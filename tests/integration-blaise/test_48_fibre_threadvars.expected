@@ -1,0 +1,9 @@
+Counter = 100
+Me = 1
+Stepped to line: test_48_fibre_threadvars.pas:23
+Counter = 101
+Counter = 200
+Me = 2
+Stepped to line: test_48_fibre_threadvars.pas:23
+Counter = 202
+Counter = 7
