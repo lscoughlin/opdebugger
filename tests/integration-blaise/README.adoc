@@ -62,6 +62,42 @@ The compiler is located via `$BLAISE` or `$BLAISE_ROOT` (default
 pasbuild compile -m blaise-compiler --compiler compiler/target/blaise
 ----
 
+== Fibre and threadvar programs
+
+Programs 48 to 50 run real fibres from `Async.Fibers` and are debugged through
+the fibre table the runtime publishes (see `docs/opdf-specification.adoc`,
+location kind 6).  The expected files were written from what each program must
+do before the programs were first run.
+
+`test_48_fibre_threadvars`:: Two fibres on one worker store different values in
+one fibre-local `threadvar`, yield and resume.  The breakpoint after the yield
+stops in fibre 1 and then in fibre 2; `print` shows each fibre's own value, a
+`next` changes it in that fibre only, and a last stop in the main program (the
+worker thread's root context) shows the main program's value.  This is the
+first `threadvar` display.
+
+`test_49_next_over_yield`:: `next` over `FiberYield` while a second fibre runs
+the same routine.  A temporary breakpoint stops fibre 1; each `next` over a
+yield ends on the next line of fibre 1 (`Me` stays 1), and `Trace` shows that
+fibre 2 ran in between.  The step breakpoints that fibre 2 passes are skipped
+without a stop.
+
+`test_50_cancel_terminate`:: Break-on-raise with a real cancellation.  A fibre
+ends a sleeping fibre through `IThread.Terminate`; the runtime raises
+`EFiberCancelled` in the sleeper, and pdr skips it, so the first stop is the
+ordinary `EKaboom`.  After `catchcancel` the cancellation of the second sleeper
+stops inside `FiberSleep`.  The second stop names the runtime's raise
+(`async.fibers.pas`, in `ObserveCancel`), so its line number in the expected
+file moves when that unit changes above `ObserveCancel`; the frame shown is the
+program's own `SleeperB`.
+
+The fibre-selecting requests of the adapter (`threads`, `stackTrace` of a
+parked fibre, `pdrFibres`) have no command-line equivalent, so the parked-fibre,
+thread-cap and foreign-thread programs are driven over DAP:
+`../dap-integration/dap_fibres_test.py` with the programs in
+`../dap-integration/programs` (`dap_parked_fibre`, `dap_http_fibres`,
+`dap_foreign_thread`).
+
 == Regenerating a baseline
 
 Run the test once without an `.expected` file; the harness writes

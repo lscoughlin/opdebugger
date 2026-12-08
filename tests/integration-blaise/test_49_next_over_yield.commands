@@ -1,0 +1,17 @@
+run
+tbreak test_49_next_over_yield.pas:20
+break test_49_next_over_yield.pas:31
+continue
+print Me
+print Trace
+next
+print Me
+print Trace
+next
+next
+print Me
+print Trace
+continue
+print Trace
+continue
+quit
