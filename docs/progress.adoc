@@ -58,20 +58,20 @@ decisions are in `design-decisions.adoc`.
 
 === Verified
 
-* macOS arm64 (Mach-O): `tests/integration-blaise` 44/44 (`E10-integ2.log`); the fibre table
-  reader program `tests/fibre-table` 193 passed, 0 failed (`E8fix-fibre.log`); the pasbuild
-  unit modules passed (`E8fix-unit.log`).
-* Linux x86-64 (ptrace, a real x86-64 kernel): `tests/integration-blaise` 41/41 before programs
-  48 to 50 were added (`E8-linux-integ2.log`).  The DAP sessions passed on Linux ptrace when the
-  step-message change merged.  Programs 48 to 50 have not been run on Linux in this lane.
-* DAP sessions: 87/87 checks in `E10-dap.log`; the log does not record the host.
+* Gate run at the E12 merge (`64af9be`), on macOS arm64 and on Linux x86-64 (ptrace, a real
+  x86-64 kernel, rzbox): `tests/integration-blaise` 44/44 (programs 48 to 50 included); the
+  opdebugger unit modules `test_dap` 137, `test_fibre_table` 193, `opdf_reader` 204 and
+  `opdf_adapter` 21, all passing; the three `tests/dap-integration` sessions 14/14, 9/9 and 7/7,
+  plus 87 fibre checks.
 
 === Not verified
 
 * FreeBSD ptrace adapter: `GetStopThreadId` returns 0, so a running fibre cannot be selected and
   a step cannot follow a fibre across threads.  The fibre features are not run on FreeBSD.
 * Windows debug-API adapter: never run.  Its `GetTLSBase` and `GetStopThreadId` return 0.
-  pdr does not read PE/COFF, so kind 6 on PE has no test.
+  pdr does not read PE/COFF, so kind 6 on PE has no pdr test.  A Windows Server 2022 guest
+  checked the PE kind 6 records at run time with the compiler-side `opdf-check` script; that
+  is not a pdr run.
 * Mach-O x86-64: the x86-64 path of the macOS adapter is untested, as before.
 * macOS watchpoints cover the main thread only.  A fibre that runs on another OS thread does not
   trigger a watch set on it.
@@ -80,9 +80,10 @@ decisions are in `design-decisions.adoc`.
 
 === Known flakiness
 
-* `test_20_conditional_break` failed in one full macOS run during the E8 work, and in one of
-  three solo re-runs.  Programs 36 and 42 were under investigation for the same kind of
-  failure when this was written.
+* Before the E12 merge, a loaded macOS soak (150 runs) failed `test_20_conditional_break` 2
+  times, `test_36` 11 times and `test_42` 22 times: a macOS single-step was sometimes not armed
+  under load.  E12 (`64af9be`) guards the breakpoints and ignores an unrequested single-step
+  stop.  After it, 0 failures in 150 and in 250 loaded runs.
 
 == Completed Work
 
