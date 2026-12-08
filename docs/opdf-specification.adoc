@@ -1145,15 +1145,15 @@ effective_address = SlotBlock(fibre) + ( LocationData - TlsTemplateAddr )
 |`V@tpoff + FTlsSize`, where `V@tpoff` (zero or negative) is `S - FTlsAddr + Addend - FTlsSize` and `FTlsSize` is the TLS region size rounded up to its alignment. The generated code adds `V@tpoff` to the slot pointer, which is `SlotBlock + SlotSize` (the aligned end of the block); pdr starts from `SlotBlock`, so it uses the non-negative difference.
 
 |PE x86-64 (Windows)
-|`V@tpoff`, which is `S - FTlsRva + Addend`, zero or positive. The slot pointer equals `SlotBlock`. Not verified on Windows: the kind 6 path has not been run on a Windows image.
+|`V@tpoff`, which is `S - FTlsRva + Addend`, zero or positive. The slot pointer equals `SlotBlock`. Verified at run time on Windows Server 2022 (a Docker guest, `scripts/windows-vm.sh opdf-check`, which prints `WINDOWS_OPDF_OK`): the `--debug-opdf` kind 6 `LocationData - TlsTemplateAddr` equals the run-time address minus `SlotBlock`. That check reads the records; pdr's Windows debug-API adapter has not yet read a kind 6 variable, so that path is not run.
 
 |Mach-O arm64 (macOS)
 |The variable's storage label `_ts_<sym>`, in `__thread_data` or `__thread_bss`, is the variable's link-time address, and `LocationData` is that address; the variable's TLV descriptor is not used, because dyld repacks the descriptors when it loads the image. The generated code's slot pointer is `SlotBlock` minus the template start, so pdr's `SlotBlock` start and the difference `_ts_<sym>` minus the template start give the same slot.
 |===
 
-Both `LocationData` and `TlsTemplateAddr` are link-time addresses and move together under ASLR, so their difference needs no slide. These per-format rules restate the Blaise runtime ABI document, which is authoritative; several of its linker details are marked there as verify first, and a statement here is true only to the extent the implementing card confirmed it. In particular the PE column is not verified on Windows, and the Mach-O column was checked on macOS arm64 only.
+Both `LocationData` and `TlsTemplateAddr` are link-time addresses and move together under ASLR, so their difference needs no slide. These per-format rules restate the Blaise runtime ABI document, which is authoritative; several of its linker details are marked there as verify first, and a statement here is true only to the extent the implementing card confirmed it. The PE column's kind 6 record was checked at run time on Windows Server 2022, as the table says; the pdr side of PE is not run. The Mach-O column was checked on macOS arm64 only.
 
-On x86-64 ELF and PE, `LocationData` is the variable's own symbol address (in `.tdata` or `.tbss`). On arm64 Mach-O it is the `_ts_<sym>` storage label address. The template start, `TlsTemplateAddr`, is a linker-defined symbol `__tls_template_start` (`___tls_template_start` on Mach-O) at the first byte of the TLS region; it is `0` when the program has no `threadvar`.
+On x86-64 ELF and PE, `LocationData` is the variable's own symbol address (in `.tdata` or `.tbss`). On arm64 Mach-O it is the `_ts_<sym>` storage label address. The template start, `TlsTemplateAddr`, is the linker-defined symbol `__tls_template_start` (`___tls_template_start` on Mach-O) at the first byte of the TLS region. On ELF it is `0` when the program has no `threadvar`. On PE the Blaise PE linker synthesises the symbol at the image's TLS RVA (the origin the `V@tpoff` values are measured from), and it is `0` when the image has no TLS directory. Whether the PE base relocation applies to this address in `.opdf` is marked *verify first* in `runtime-abi.adoc`; the difference of the two addresses does not depend on it.
 
 If the debugger has no slot block for the selected context (for example a thread that is not running a fibre and has no attached root context), it reports the variable as unavailable rather than reading the template.
 
@@ -1191,9 +1191,12 @@ The FPC compiler emits OPDF data into an asm list (`al_opdf`) which is placed in
 
 === Windows (PE/COFF)
 
-Option 1: Custom section `.opdf`
+The emitter writes the OPDF records as a PE section named `.opdf` (the first option that was considered). The second option, a custom `RT_RCDATA` resource with ID `OPDF`, is not used.
 
-Option 2: Custom resource `RT_RCDATA`, ID `OPDF`
+* The Blaise PE linker places `.opdf` as an initialised, readable section and emits base relocations after it, so the loaded image holds slid addresses. The design appendix of `windows-x86_64-backend-design.adoc` says the section stays loadable (not discardable) in the first version.
+* Thread-local variables use the kind 6 rule above. The template address is the PE linker's synthesised `__tls_template_start`, and it is `0` when the image has no TLS directory.
+* Verified: the kind 6 records were read at run time in a Windows Server 2022 guest (`scripts/windows-vm.sh opdf-check`). Not verified: pdr on Windows. The debug-API adapter does not yet read PE OPDF or the locator, so no Windows debugger reads these records.
+* Undecided: whether the PE build strips `.opdf` for release builds as the Distribution Notes suggest; whether pdr will read the records from the file or from the running process (the design appendix allows either); and whether the first version's loadable `.opdf` stays as it is once a Windows debugger exists. The Windows debug-API design (`WaitForDebugEvent`) is not decided in this document.
 
 === macOS (Mach-O)
 
