@@ -696,6 +696,28 @@ The check reads the raised object's class name and walks its typeinfo parent cha
 
 * Turning `catchcancel` on stops at every cancellation, including the ones a program handles on purpose. Use it when the cancellation itself is the bug being chased.
 
+== Call Stack of a Fibre
+
+=== Decision: Walk From a Register Set; Select a Fibre
+
+The engine's stack walk takes its starting registers as a parameter (`GetStackFramesFrom`, `GetCallStackFrom`). `GetStackFrames` and `GetCallStack` pass the stopped thread's registers, so their output for a program without a selected fibre is what it was before. `SelectFibre(Id)` points `GetStackFrames`, `GetCallStack`, the frame list used by `frame`, `up` and `down`, and variable evaluation at a fibre of the runtime's fibre table, by the table's fibre id. `SelectFibre(0)` returns to the stopped thread. A resume or a single step ends any selection, because the saved registers are stale after the program runs.
+
+* A *parked* fibre (ready, sleeping, blocked or switched, with an even generation count) takes its registers from its table entry: the saved PC, the saved frame pointer, and the saved SP plus the size of the context-switch frame (56 bytes on x86-64, 160 on arm64), which is the stack pointer once the switch routine has returned into its caller. The walk never starts inside the switch routine, so no unwind data for it is needed.
+* A *running* fibre uses the registers of the stopped thread, and only when the table says that thread runs it. The process controller port exposes the registers of the stop thread alone, so selecting a fibre that runs on another OS thread fails.
+* The walk of a selected fibre stops at the entry trampoline (the function named `FiberTrampoline`, matched by its unqualified name), after listing it as the last frame; at a zero return address; and when a frame record would leave the stack range the table entry gives (`StackBase` to `StackBase + StackSize`), so a damaged chain cannot read another fibre's stack. A fibre that has never run shows one frame, the trampoline. The walk of the stopped thread without a selection is unchanged and does not apply these stops.
+* Frame 0 of a parked fibre's stack is the selected frame after `SelectFibre`; locals are read relative to the saved frame pointer.
+
+=== Decision: Fibre-Local Variables Through the Engine
+
+At start-up the engine reads the table locator from the debug-info reader and builds a `TFibreTableReader` over the process controller; the reader is invalidated on every resume and single step. The type system gets the reader, the locator's TLS template address, the selected fibre and the stop thread's OS thread id, so a fibre-local variable (`LocationExpr = 6`) resolves to the slot block of the selected fibre, or of the context the table lists for the stop thread. The engine's own address computations (the watchpoint, array-slice and `set` paths) have a kind 6 branch beside each kind 4 branch; they repeat the type system's rule (slot block base plus `LocationData - TlsTemplateAddr`) because the type system's resolver is private to that unit. With no table, no template address or no context the address is 0 and the value text is `<no fibre context>`.
+
+The stop thread's id comes from a new port method, `IProcessController.GetStopThreadId`. The Linux adapter returns the kernel thread id of the thread it traces, the macOS adapter the 64-bit thread id of its current thread port (`THREAD_IDENTIFIER_INFO`, the value `pthread_threadid_np` gives). The FreeBSD and Windows adapters return 0, meaning unknown: the engine then assumes no context for the stopped thread, a parked fibre can still be selected, and a running fibre cannot. Whether the id the runtime publishes in its per-thread table equals each adapter's id is checked by the runtime-ABI document and has not been verified on every platform here.
+
+**Trade-offs**:
+
+* Selecting a running fibre on a thread other than the stop thread would need a port to read another thread's registers; that is left out so the port gains one method only.
+* The Windows and FreeBSD adapters cannot take part in running-fibre selection until they report their stop thread.
+
 == Platform Support Matrix
 
 [cols="1,1,1,2,1"]

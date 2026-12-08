@@ -14,12 +14,18 @@
   fake table: the current context of a thread, a selected parked fibre, the
   no-context text, a missing table or template address, the slide
   independence of the offset, and that a LocationExpr = 4 variable is
-  unchanged.  Exit code 0 when every check passes.
+  unchanged.  Also checks the engine's call stack from a register set
+  (TDebuggerEngine, with a fake controller, debug-info reader and x86-64
+  architecture adapter): a parked fibre's saved frame chain, the stop at the
+  entry trampoline and at the fibre's stack bounds, a fibre that never ran,
+  a running fibre on the stop thread, the refusals of SelectFibre, kind 6
+  variables through the engine, the unchanged stack of the stopped thread,
+  and the stop thread id.  Exit code 0 when every check passes.
 }
 program test_fibre_table;
 
 uses
-  SysUtils, opdf_types, pdr_ports, pdr_fibres, pdr_typesys;
+  SysUtils, opdf_types, pdr_ports, pdr_fibres, pdr_typesys, pdr_engine;
 
 type
   { A debug-info reader that knows one variable (Known: 'Counter' in the
@@ -28,6 +34,14 @@ type
   TFakeDebugInfo = class(TObject, IDebugInfoReader)
   public
     Known: TVariableInfo;
+    { Routines FindFunctionByAddress knows: [Lo, Hi) and a name }
+    FuncLo: array[0..7] of UInt64;
+    FuncHi: array[0..7] of UInt64;
+    FuncName: array[0..7] of String;
+    FuncCount: Int;
+    HasLocator: Boolean;
+    Loc: TFibreTableLocator;
+    procedure AddFunc(ALo, AHi: UInt64; const AName: String);
     function Load(const BinaryPath: String): Boolean;
     function FindVariable(const Name: String; out VarInfo: TVariableInfo): Boolean;
     function FindVariableWithScope(const Name: String; RIP: UInt64;
@@ -130,9 +144,28 @@ begin
   SetLength(Result, 0);
 end;
 
+procedure TFakeDebugInfo.AddFunc(ALo, AHi: UInt64; const AName: String);
+begin
+  FuncLo[FuncCount] := ALo;
+  FuncHi[FuncCount] := AHi;
+  FuncName[FuncCount] := AName;
+  Inc(FuncCount);
+end;
+
 function TFakeDebugInfo.FindFunctionByAddress(Address: UInt64; out FuncInfo: TFunctionInfo): Boolean;
+var
+  I: Int;
 begin
   Result := False;
+  for I := 0 to FuncCount - 1 do
+    if (Address >= FuncLo[I]) and (Address < FuncHi[I]) then
+    begin
+      FuncInfo.Name := FuncName[I];
+      FuncInfo.LowPC := FuncLo[I];
+      FuncInfo.HighPC := FuncHi[I];
+      Result := True;
+      Exit;
+    end;
 end;
 
 function TFakeDebugInfo.GetScopeLocals(RIP: UInt64): TVariableInfoArray;
@@ -179,7 +212,107 @@ end;
 
 function TFakeDebugInfo.FindFibreTableLocator(out Locator: TFibreTableLocator): Boolean;
 begin
+  Result := HasLocator;
+  if HasLocator then
+    Locator := Loc;
+end;
+
+type
+  { The x86-64 architecture adapter reduced to what the stack walk asks }
+  TFakeArch = class(TObject, IArchAdapter)
+  public
+    function GetArch(): TCpuArch;
+    function GetPointerSize(): Byte;
+    function GetWordSize(): Byte;
+    function ReadPointer(Address: UInt64; out Ptr: UInt64): Boolean;
+    function GetDefaultCallingConvention(): TCallingConvention;
+    function GetFramePointer(const Regs: TRegisters): UInt64;
+    function GetArgument(const Regs: TRegisters; N: Int; out Value: UInt64): Boolean;
+    function GetReturnAddress(const Regs: TRegisters; AtEntry: Boolean;
+      out Addr: UInt64): Boolean;
+    function GetCallerAtEntry(const Regs: TRegisters; AStep: Int;
+      var AStackPtr: UInt64; out RetAddr: UInt64): Boolean;
+    function GetEntryStepLimit(): Int;
+    function PopFrame(var Regs: TRegisters; AValue: Int64;
+      AHasValue: Boolean): Boolean;
+    function IsCallInto(const ABefore, AAfter: TRegisters;
+      out AReturnAddr, AReturnSP: UInt64): Boolean;
+    function FormatRegisters(const Regs: TRegisters): TStringArray;
+  end;
+
+function TFakeArch.GetArch(): TCpuArch;
+begin
+  Result := caX86_64;
+end;
+
+function TFakeArch.GetPointerSize(): Byte;
+begin
+  Result := 8;
+end;
+
+function TFakeArch.GetWordSize(): Byte;
+begin
+  Result := 8;
+end;
+
+function TFakeArch.ReadPointer(Address: UInt64; out Ptr: UInt64): Boolean;
+begin
+  Ptr := 0;
   Result := False;
+end;
+
+function TFakeArch.GetDefaultCallingConvention(): TCallingConvention;
+begin
+  Result := TCallingConvention(0);
+end;
+
+function TFakeArch.GetFramePointer(const Regs: TRegisters): UInt64;
+begin
+  Result := Regs.R[X86_RBP];
+end;
+
+function TFakeArch.GetArgument(const Regs: TRegisters; N: Int; out Value: UInt64): Boolean;
+begin
+  Value := 0;
+  Result := False;
+end;
+
+function TFakeArch.GetReturnAddress(const Regs: TRegisters; AtEntry: Boolean;
+  out Addr: UInt64): Boolean;
+begin
+  Addr := 0;
+  Result := False;
+end;
+
+function TFakeArch.GetCallerAtEntry(const Regs: TRegisters; AStep: Int;
+  var AStackPtr: UInt64; out RetAddr: UInt64): Boolean;
+begin
+  RetAddr := 0;
+  Result := False;
+end;
+
+function TFakeArch.GetEntryStepLimit(): Int;
+begin
+  Result := 1;
+end;
+
+function TFakeArch.PopFrame(var Regs: TRegisters; AValue: Int64;
+  AHasValue: Boolean): Boolean;
+begin
+  Result := False;
+end;
+
+function TFakeArch.IsCallInto(const ABefore, AAfter: TRegisters;
+  out AReturnAddr, AReturnSP: UInt64): Boolean;
+begin
+  AReturnAddr := 0;
+  AReturnSP := 0;
+  Result := False;
+end;
+
+function TFakeArch.FormatRegisters(const Regs: TRegisters): TStringArray;
+begin
+  SetLength(Result, 0);
 end;
 
 var
@@ -576,6 +709,225 @@ begin
   T.Free();
 end;
 
+{ One frame record: the caller's frame pointer, then the return address }
+procedure PutFrame(M: TFakeProcessMemory; FP, PrevFP, RetAddr: UInt64);
+begin
+  M.PutU64(FP, PrevFP);
+  M.PutU64(FP + 8, RetAddr);
+end;
+
+function NamesOf(const F: TStackFrameArray): String;
+var
+  I: Int;
+begin
+  Result := '';
+  for I := 0 to High(F) do
+  begin
+    if I > 0 then
+      Result := Result + ',';
+    Result := Result + F[I].FunctionName;
+  end;
+end;
+
+procedure TestEngineStack;
+const
+  FN_A = $5000;       { Worker: where a parked fibre resumes }
+  FN_B = $5100;       { Outer: Worker's caller }
+  FN_TRAMP = $5200;   { the fibre entry trampoline }
+  FN_BEYOND = $5300;  { above the trampoline: a fibre walk must not reach it }
+  FN_MAIN = $5400;    { the stop thread's own code }
+  TRAMP_NAME = 'async.fibers.context.FiberTrampoline';
+var
+  T: TFakeFibreTable;
+  Fake: TFakeDebugInfo;
+  Arch: TFakeArch;
+  Eng: TDebuggerEngine;
+  Stack, Stack2, Tls: UInt64;
+  F, Plain: TStackFrameArray;
+  Lines: TStringArray;
+  Regs: TRegisters;
+  V: TVariableValue;
+  E: TFibreEntry;
+begin
+  WriteLn('call stack from a register set; fibre selection');
+  T := TFakeFibreTable.Create(8, 4, 64);
+  T.AddFibre(100, FIBRE_STATE_RUNNING, FIBRE_FLAG_ROOT, 'main');   { 0: on thread 501 }
+  T.AddFibre(101, FIBRE_STATE_READY, 0, 'worker');                  { 1: parked }
+  T.AddFibre(102, FIBRE_STATE_READY, 0, 'fresh');                   { 2: never ran }
+  T.AddFibre(103, FIBRE_STATE_SLEEPING, 0, 'wild');                 { 3: chain leaves its stack }
+  T.AddFibre(104, FIBRE_STATE_RUNNING, 0, 'other');                 { 4: on thread 777 }
+  T.AddFibre(105, FIBRE_STATE_READY, 0, 'torn');                    { 5: odd Gen }
+  T.AddThread(501, T.ContextOf(0), T.ContextOf(0), 0);
+  T.AddThread(777, T.ContextOf(4), T.ContextOf(4), 0);
+  T.SetThreads(0, 501, 501, 0);
+  T.SetThreads(4, 777, 777, 0);
+  T.SetGen(5, 1);
+  Stack := T.AddRegion(4096);
+  Stack2 := T.AddRegion(4096);
+  T.SetStack(0, Stack2, 4096);
+  T.SetStack(1, Stack, 4096);
+  T.SetStack(2, Stack2, 4096);
+  T.SetStack(3, Stack2, 4096);
+
+  Fake := TFakeDebugInfo.Create();
+  Fake.AddFunc(FN_A, FN_A + $100, 'Worker');
+  Fake.AddFunc(FN_B, FN_B + $100, 'Outer');
+  Fake.AddFunc(FN_TRAMP, FN_TRAMP + $100, TRAMP_NAME);
+  Fake.AddFunc(FN_BEYOND, FN_BEYOND + $100, 'Beyond');
+  Fake.AddFunc(FN_MAIN, FN_MAIN + $100, 'MainLoop');
+  Tls := T.Locator().TlsTemplateAddr;
+  Fake.HasLocator := True;
+  Fake.Loc := T.Locator();
+  Fake.Known := MakeFibreVar('Counter', 6, Int64(Tls + $10));
+  Arch := TFakeArch.Create();
+
+  { Fibre 101, parked: Worker (SavedPC), Outer, the trampoline, and a chain
+    that goes on above it }
+  PutFrame(T.Memory, Stack + $700, Stack + $800, FN_B + 5);
+  PutFrame(T.Memory, Stack + $800, Stack + $900, FN_TRAMP + 9);
+  PutFrame(T.Memory, Stack + $900, Stack + $A00, FN_BEYOND + 1);
+  T.SetSaved(1, Stack + $600, FN_A + 7, Stack + $700);
+  { Fibre 102 never ran: FiberSpawn's synthetic frame, SavedFP 0 }
+  T.SetSaved(2, Stack2 + $F00, FN_TRAMP, 0);
+  { Fibre 103: its saved frame pointer is inside another stack }
+  T.SetSaved(3, Stack2 + $F00, FN_A + 1, Stack + $700);
+  { Fibre 105: invalid saved registers }
+  T.SetSaved(5, Stack + $600, FN_A + 7, Stack + $700);
+  { The stop thread (501) runs fibre 100: MainLoop, Outer, the trampoline
+    and, above it, a routine }
+  PutFrame(T.Memory, Stack2 + $100, Stack2 + $200, FN_B + 1);
+  PutFrame(T.Memory, Stack2 + $200, Stack2 + $300, FN_TRAMP + 2);
+  PutFrame(T.Memory, Stack2 + $300, Stack2 + $400, FN_BEYOND + 3);
+  FillByte(T.Memory.Regs, SizeOf(T.Memory.Regs), 0);
+  T.Memory.Regs.PC := FN_MAIN + 3;
+  T.Memory.Regs.SP := Stack2 + $80;
+  T.Memory.Regs.R[X86_RBP] := Stack2 + $100;
+  T.Memory.HaveRegs := True;
+  T.Memory.StopTid := 501;
+  T.Memory.AttachOk := True;
+  T.Memory.PutU32(T.SlotBlockOf(0) + $10, 42);
+  T.Memory.PutU32(T.SlotBlockOf(1) + $10, 7);
+
+  Eng := TDebuggerEngine.Create(T.Memory, Fake, Arch);
+  Eng.Attach(1);
+  Eng.AttachFibreTable();
+  Check('stop thread id comes from the controller', Eng.StopThreadId() = 501,
+    IntToStr(Int64(Eng.StopThreadId())));
+  Check('the engine builds a fibre table reader', Eng.FibreTable() <> nil);
+  Check('the reader sees the six fibres', Eng.FibreTable().FibreCount() = 6);
+
+  { The stopped thread's stack, no selection: unchanged behaviour, the walk
+    goes on above the trampoline }
+  Plain := Eng.GetStackFrames();
+  Check('no selection: the stop thread stack, as before',
+    NamesOf(Plain) = 'MainLoop,Outer,' + TRAMP_NAME + ',Beyond', NamesOf(Plain));
+  Check('no selection: SelectedFibreId is 0', Eng.SelectedFibreId = 0);
+
+  { Walk from a register set given by the caller }
+  Check('GetStackFramesFrom walks the registers it is given',
+    NamesOf(Eng.GetStackFramesFrom(T.Memory.Regs)) = NamesOf(Plain));
+  Lines := Eng.GetCallStackFrom(T.Memory.Regs, 2);
+  Check('GetCallStackFrom formats the same frames',
+    (Length(Lines) = 2) and (Pos('#0 MainLoop', Lines[0]) = 0), IntToStr(Length(Lines)));
+
+  { A parked fibre }
+  Check('select parked fibre 101', Eng.SelectFibre(101));
+  Check('selected id is kept', Eng.SelectedFibreId = 101);
+  F := Eng.GetStackFrames();
+  Check('parked fibre: saved chain, stops at the trampoline',
+    NamesOf(F) = 'Worker,Outer,' + TRAMP_NAME, NamesOf(F));
+  Check('parked fibre: frame 0 is the saved PC', (Length(F) > 0) and (F[0].Address = FN_A + 7));
+  F := Eng.GetStackFrames(2);
+  Check('parked fibre: limit is honoured', Length(F) = 2);
+  Lines := Eng.GetCallStack();
+  Check('parked fibre: GetCallStack formats the fibre stack',
+    (Length(Lines) = 3) and (Pos('#0 Worker', Lines[0]) = 0), IntToStr(Length(Lines)));
+  Check('parked fibre: frame 0 selected', Eng.SelectedFrameIndex = 0);
+  V := Eng.EvaluateExpression('Counter');
+  Check('parked fibre: kind 6 variable reads its own slot block', V.Value = '7', V.Value);
+
+  { Back to the stopped thread }
+  Check('select none', Eng.SelectFibre(0));
+  Check('select none: selection cleared', Eng.SelectedFibreId = 0);
+  Check('select none: stop thread stack again',
+    NamesOf(Eng.GetStackFrames()) = NamesOf(Plain));
+  V := Eng.EvaluateExpression('Counter');
+  Check('select none: kind 6 reads the stop thread''s context', V.Value = '42', V.Value);
+
+  { A fibre that never ran }
+  Check('select fibre 102', Eng.SelectFibre(102));
+  F := Eng.GetStackFrames();
+  Check('never-run fibre: one frame, the trampoline',
+    (Length(F) = 1) and (F[0].FunctionName = TRAMP_NAME), NamesOf(F));
+
+  { A chain that leaves the fibre's stack bounds }
+  Check('select fibre 103', Eng.SelectFibre(103));
+  F := Eng.GetStackFrames();
+  Check('out-of-bounds chain: the walk stops at the stack bounds',
+    NamesOf(F) = 'Worker', NamesOf(F));
+
+  { A running fibre on the stop thread uses the thread's registers, and
+    stops at the trampoline }
+  Check('select running fibre 100', Eng.SelectFibre(100));
+  F := Eng.GetStackFrames();
+  Check('running fibre: the thread''s stack up to the trampoline',
+    NamesOf(F) = 'MainLoop,Outer,' + TRAMP_NAME, NamesOf(F));
+
+  { Refusals leave the previous selection alone }
+  Check('running fibre on another thread is refused', not Eng.SelectFibre(104));
+  Check('unknown fibre id is refused', not Eng.SelectFibre(4242));
+  Check('invalid saved registers are refused', not Eng.SelectFibre(105));
+  Check('a refusal keeps the selection', Eng.SelectedFibreId = 100);
+  Eng.SelectFibre(0);
+
+  { Every resume drops the table's cache (the fake controller refuses to
+    resume, which still goes through the engine's resume path) }
+  Eng.FibreTable().GetFibre(1, E);
+  T.SetSaved(1, Stack + $600, FN_A + 9, Stack + $700);
+  Eng.FibreTable().GetFibre(1, E);
+  Check('table reads are cached between stops', E.SavedPC = FN_A + 7);
+  Eng.Resume();
+  Eng.FibreTable().GetFibre(1, E);
+  Check('Resume invalidates the table cache', E.SavedPC = FN_A + 9);
+  T.SetSaved(1, Stack + $600, FN_A + 11, Stack + $700);
+  Eng.Step();
+  Eng.FibreTable().GetFibre(1, E);
+  Check('Step invalidates the table cache', E.SavedPC = FN_A + 11);
+  T.SetSaved(1, Stack + $600, FN_A + 7, Stack + $700);
+
+  { No table: nothing to select }
+  Eng.Free();
+  Fake.HasLocator := False;
+  Eng := TDebuggerEngine.Create(T.Memory, Fake, Arch);
+  Eng.Attach(1);
+  Eng.AttachFibreTable();
+  Check('no locator: no table', Eng.FibreTable() = nil);
+  Check('no locator: SelectFibre is refused', not Eng.SelectFibre(101));
+  Check('no locator: the stop thread stack is still walked',
+    NamesOf(Eng.GetStackFrames()) = NamesOf(Plain));
+  V := Eng.EvaluateExpression('Counter');
+  Check('no locator: kind 6 shows <no fibre context>', V.Value = NO_FIBRE_CONTEXT_TEXT, V.Value);
+
+  { An adapter that cannot report the thread: no default context }
+  Fake.HasLocator := True;
+  Eng.Free();
+  T.Memory.StopTid := 0;
+  Eng := TDebuggerEngine.Create(T.Memory, Fake, Arch);
+  Eng.Attach(1);
+  Eng.AttachFibreTable();
+  Check('unknown stop thread: id is 0', Eng.StopThreadId() = 0);
+  V := Eng.EvaluateExpression('Counter');
+  Check('unknown stop thread: kind 6 shows <no fibre context>',
+    V.Value = NO_FIBRE_CONTEXT_TEXT, V.Value);
+  Check('unknown stop thread: a parked fibre can still be selected', Eng.SelectFibre(101));
+  V := Eng.EvaluateExpression('Counter');
+  Check('unknown stop thread: ... and its variable read', V.Value = '7', V.Value);
+  Check('unknown stop thread: a running fibre is refused', not Eng.SelectFibre(100));
+
+  Eng.Free();
+  T.Free();
+end;
+
 begin
   WriteLn('Fibre table reader tests');
   TestFewFibres();
@@ -585,6 +937,7 @@ begin
   TestBadThreadTable();
   TestInvalidate();
   TestFibreLocal();
+  TestEngineStack();
   WriteLn();
   WriteLn(Passed, ' passed, ', Failed, ' failed');
   if Failed > 0 then

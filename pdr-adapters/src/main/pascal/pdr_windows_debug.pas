@@ -86,6 +86,7 @@ type
     function SendInterrupt: Boolean;
     function GetLoadBase(const BinaryPath: String): QWord;
     function GetTLSBase: QWord;
+    function GetStopThreadId: QWord;
 
     property IsAttached: Boolean read FAttached;
   end;
@@ -1431,6 +1432,12 @@ function TWindowsDebugAdapter.GetTLSBase: QWord;
 begin
   { TODO: Use NtQueryInformationThread(ThreadBasicInformation) to read
     the TEB address, then dereference the TLS pointer — untested. }
+  Result := 0;
+end;
+
+{ Unknown: the adapter does not keep the thread id of the last debug event. }
+function TWindowsDebugAdapter.GetStopThreadId: QWord;
+begin
   Result := 0;
 end;
 

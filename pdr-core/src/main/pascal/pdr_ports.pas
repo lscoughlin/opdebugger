@@ -465,6 +465,13 @@ type
       Used to resolve threadvar locations (LocationExpr = 4).
       Returns 0 if TLS is not available or on error. }
     function GetTLSBase: UInt64;
+
+    { The OS thread id of the thread the process is stopped in (the thread
+      GetRegisters describes), in the numbering the runtime's per-thread
+      table uses (Blaise runtime ABI, per-thread table: OsThreadId).  The
+      engine uses it to find the fibre that thread runs.  Returns 0 when the
+      adapter cannot tell, which means "unknown": no fibre is then assumed. }
+    function GetStopThreadId: UInt64;
   end;
 
   { Debug Info Reader Port - Format-specific debug info reading }
