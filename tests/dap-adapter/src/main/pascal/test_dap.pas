@@ -7,8 +7,9 @@
 
   Framing round trips, and DAP sessions driven against a scripted backend:
   the launch handshake, breakpoints replaced per file, stops and exits,
-  stack frames, locals and evaluate, failures.  Exit code 0 when every
-  check passes.
+  stack frames, locals and evaluate, failures, the thread list with a fibre
+  table, and stack frames, scopes, variables and stopped events by thread.
+  Exit code 0 when every check passes.
 }
 program test_dap;
 
@@ -26,6 +27,10 @@ type
     NextHandle: Int;
     { The fibre table the backend reports; nil for a program without one }
     Table: IFibreTable;
+    { The OS thread the program stopped on, and the fibre selected by
+      SelectFibre (0 for none) }
+    StopTid: UInt64;
+    Selected: UInt64;
     constructor Create;
     destructor Destroy; override;
     function Launch(const AProgram: String; const AArgs: array of String; const ACwd: String;
@@ -44,6 +49,9 @@ type
     procedure Pause;
     procedure SetCatchExceptions(ACatch: Boolean);
     function FibreTable: IFibreTable;
+    function SelectFibre(AId: UInt64): Boolean;
+    function SelectedFibreId: UInt64;
+    function StopThreadId: UInt64;
     function Take: TStopInfo;
   end;
 
@@ -127,6 +135,40 @@ begin
   Result := Table;
 end;
 
+{ Like the engine: a running fibre is selectable only on the stop thread,
+  a parked one only when its saved registers are valid }
+function TFakeBackend.SelectFibre(AId: UInt64): Boolean;
+var
+  E: TFibreEntry;
+begin
+  Result := False;
+  if AId = 0 then
+  begin
+    Selected := 0;
+    Log.Add('select 0');
+    Exit(True);
+  end;
+  if (Table = nil) or not Table.EntryByID(AId, E) then
+    Exit;
+  if (E.CurOsThread <> 0) and (E.CurOsThread <> StopTid) then
+    Exit;
+  if (E.CurOsThread = 0) and not E.SavedValid then
+    Exit;
+  Selected := AId;
+  Log.Add('select ' + IntToStr(Int(AId)));
+  Result := True;
+end;
+
+function TFakeBackend.SelectedFibreId: UInt64;
+begin
+  Result := Selected;
+end;
+
+function TFakeBackend.StopThreadId: UInt64;
+begin
+  Result := StopTid;
+end;
+
 function TFakeBackend.Take: TStopInfo;
 begin
   if NextStop < Length(Stops) then
@@ -163,7 +205,25 @@ begin
 end;
 
 function TFakeBackend.Frames: TStackFrameArray;
+var
+  I: Int;
 begin
+  if Selected <> 0 then
+  begin
+    { A selected fibre has three frames of its own }
+    SetLength(Result, 3);
+    for I := 0 to 2 do
+    begin
+      Result[I].Index := I;
+      Result[I].FunctionName := 'F' + IntToStr(Int(Selected)) + '.' + IntToStr(I);
+      Result[I].FileName := '';
+      Result[I].LineNumber := 0;
+      Result[I].Address := UInt64($7000) + UInt64(I);
+      Result[I].HasFunction := True;
+      Result[I].HasLine := False;
+    end;
+    Exit;
+  end;
   SetLength(Result, 2);
   Result[0].Index := 0;
   Result[0].FunctionName := 'Level2';
@@ -602,6 +662,120 @@ begin
   CheckEquals('pause', M.Objects['body'].Strings['reason'], 'stopped because paused');
 end;
 
+{ Stack frames, scopes, variables and stopped events by fibre.  The stop
+  thread runs fibre 3 (context 2); OS thread 200 runs no fibre; OS thread
+  100 runs fibre 1 and OS thread 300 runs fibre 3.  Fibre 2 is parked. }
+procedure TestFibreFrames;
+var
+  B: TFakeBackend;
+  C: TCapture;
+  S: TDapSession;
+  Fake: TFakeFibreTable;
+  Rd: TFibreTableReader;
+  M: TJSONObject;
+  L: TJSONArray;
+  F2: Int;
+  I: Int;
+begin
+  Fake := TFakeFibreTable.Create(10, 4, 64);
+  Fake.AddFibre(UInt64(1), UInt32(FIBRE_STATE_RUNNING), 0, '');
+  Fake.SetThreads(0, UInt64(100), UInt64(100), UInt64(0));
+  Fake.AddFibre(UInt64(2), UInt32(FIBRE_STATE_READY), 0, 'parked');
+  Fake.SetSaved(1, UInt64($5000), UInt64($6000), UInt64($7000));
+  Fake.AddFibre(UInt64(3), UInt32(FIBRE_STATE_RUNNING), 0, '');
+  Fake.SetThreads(2, UInt64(300), UInt64(300), UInt64(0));
+  Fake.AddThread(UInt64(100), Fake.ContextOf(0), UInt64(0), UInt32(0));
+  Fake.AddThread(UInt64(200), UInt64(0), UInt64(0), UInt32(0));
+  Fake.AddThread(UInt64(300), Fake.ContextOf(2), UInt64(0), UInt32(0));
+  Rd := TFibreTableReader.Create();
+  Rd.Attach(Fake.Memory, Fake.Locator());
+
+  NewSession(B, C, S);
+  B.Table := Rd;
+  B.StopTid := UInt64(300);
+  SetLength(B.Stops, 3);
+  for I := 0 to 2 do
+    B.Stops[I] := StopInfo(srBreakpoint);
+  Launch(S, '');
+  S.Handle(Req('configurationDone', ''));
+
+  { stopped: the context active on the stop thread is fibre 3 }
+  Check(Pos('"threadId":3,', C.Messages[C.Messages.Count - 1]) > 0,
+    'stopped: the fibre that hit the stop');
+
+  { the stop thread's fibre: the default frames, ids as before }
+  S.Handle(Req('stackTrace', '{"threadId": 3}'));
+  M := C.Find('response', 'stackTrace');
+  CheckEquals('2', IntToStr(M.Objects['body'].Integers['totalFrames']), 'stop fibre: default frames');
+  CheckEquals('0', IntToStr(TJSONObject(M.Objects['body'].Arrays['stackFrames'][0]).Integers['id']),
+    'stop fibre: frame id is the index');
+
+  { a parked fibre: its own frames, and the selection is restored }
+  S.Handle(Req('stackTrace', '{"threadId": 2}'));
+  M := C.Find('response', 'stackTrace');
+  Check((M <> nil) and M.Booleans['success'], 'parked fibre: stackTrace succeeds');
+  CheckEquals('3', IntToStr(M.Objects['body'].Integers['totalFrames']), 'parked fibre: its frames');
+  L := M.Objects['body'].Arrays['stackFrames'];
+  CheckEquals('F2.0', TJSONObject(L[0]).Strings['name'], 'parked fibre: frame name');
+  Check(B.Log.IndexOf('select 2') >= 0, 'parked fibre: selected');
+  CheckEquals('0', IntToStr(Int(B.SelectedFibreId())), 'parked fibre: selection restored');
+  F2 := TJSONObject(L[0]).Integers['id'];
+  Check(F2 >= 4000000000, 'parked fibre: foreign frame id');
+
+  { scopes and variables of that frame reach the fibre's locals }
+  S.Handle(Req('scopes', '{"frameId": ' + IntToStr(F2) + '}'));
+  M := C.Find('response', 'scopes');
+  Check((M <> nil) and M.Booleans['success'], 'foreign frame: scopes succeed');
+  L := M.Objects['body'].Arrays['scopes'];
+  S.Handle(Req('variables', '{"variablesReference": ' +
+    IntToStr(TJSONObject(L[1]).Integers['variablesReference']) + '}'));
+  M := C.Find('response', 'variables');
+  CheckEquals('1', IntToStr(M.Objects['body'].Arrays['variables'].Count), 'foreign frame: locals (N, not the parameter)');
+  Check(B.Log.IndexOf('locals 0') >= 0, 'foreign frame: locals read');
+  CheckEquals('0', IntToStr(Int(B.SelectedFibreId())), 'foreign frame: selection restored after variables');
+
+  { evaluate in that frame }
+  S.Handle(Req('evaluate', '{"frameId": ' + IntToStr(F2) + ', "expression": "N"}'));
+  M := C.Find('response', 'evaluate');
+  Check((M <> nil) and M.Booleans['success'], 'foreign frame: evaluate succeeds');
+  Check(B.Log.IndexOf('eval 0 N') >= 0, 'foreign frame: evaluated in the frame');
+
+  { a running fibre on another OS thread has no registers: no frames }
+  S.Handle(Req('stackTrace', '{"threadId": 1}'));
+  M := C.Find('response', 'stackTrace');
+  Check((M <> nil) and M.Booleans['success'], 'refused fibre: success');
+  CheckEquals('0', IntToStr(M.Objects['body'].Integers['totalFrames']), 'refused fibre: no frames');
+
+  { OS thread 200 (range position 1) runs no fibre and is not the stop thread }
+  S.Handle(Req('stackTrace', '{"threadId": 1073741825}'));
+  M := C.Find('response', 'stackTrace');
+  CheckEquals('0', IntToStr(M.Objects['body'].Integers['totalFrames']), 'OS thread: no frames');
+
+  { ids that do not exist: errors }
+  S.Handle(Req('stackTrace', '{"threadId": 99999}'));
+  Check(not C.Find('response', 'stackTrace').Booleans['success'], 'unknown fibre id fails');
+  S.Handle(Req('stackTrace', '{"threadId": 0}'));
+  Check(not C.Find('response', 'stackTrace').Booleans['success'], 'summary id 0 fails');
+  S.Handle(Req('stackTrace', '{"threadId": 1073741826}'));
+  Check(not C.Find('response', 'stackTrace').Booleans['success'], 'OS thread with a fibre fails');
+  S.Handle(Req('stackTrace', '{"threadId": 1073741827}'));
+  Check(not C.Find('response', 'stackTrace').Booleans['success'], 'OS range id past the table fails');
+  S.Handle(Req('scopes', '{"frameId": ' + IntToStr(F2 + 50) + '}'));
+  Check(not C.Find('response', 'scopes').Booleans['success'], 'unknown foreign frame fails');
+
+  { the stopped event follows the stop thread: OS thread 200 has its range id,
+    an unknown thread reports 1 }
+  B.StopTid := UInt64(200);
+  S.Handle(Req('continue', '{"threadId": 1}'));
+  Check(Pos('"threadId":1073741825,', C.Messages[C.Messages.Count - 1]) > 0,
+    'stopped: OS thread without a fibre uses its range id');
+  B.StopTid := UInt64(999);
+  S.Handle(Req('continue', '{"threadId": 1}'));
+  Check(Pos('"threadId":1,', C.Messages[C.Messages.Count - 1]) > 0,
+    'stopped: unknown stop thread reports 1');
+  CheckEquals('0', IntToStr(Int(B.SelectedFibreId())), 'selection clear at the end');
+end;
+
 { The threads array of the last threads response }
 function ThreadsArray(C: TCapture): TJSONArray;
 var
@@ -706,6 +880,7 @@ begin
   TestExceptionFilters();
   TestPause();
   TestFibreThreads();
+  TestFibreFrames();
   WriteLn(Checks - Failures, '/', Checks, ' checks passed');
   if Failures > 0 then
     Halt(1);

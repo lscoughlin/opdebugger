@@ -35,8 +35,30 @@
     * OsThreadIdBase + n: an OS thread that runs no fibre, where n is its
       position in the per-thread table.  The id holds while the program
       stays stopped; the next stop may renumber it.
-  The stopped event still reports threadId 1 (mapping it to the stopping
-  fibre is not implemented yet).
+  The stopped event carries the id of the thread the program stopped on:
+  the fibre whose context is active on the stop thread (matched through
+  the per-thread entry's active context and the fibre entry's Context);
+  OsThreadIdBase + position when the stop thread runs no fibre; 1 when
+  there is no fibre table, the stop thread is unknown, or it matches
+  nothing.
+
+  Requests stackTrace, scopes, variables and evaluate on a thread:
+    * stackTrace takes threadId.  The stop thread (and an absent threadId)
+      uses the frames of the current selection, with frame ids as before
+      (the index).  Any other fibre or OS thread selects its fibre through
+      IDebugBackend.SelectFibre (an OS thread that is not the stop thread
+      has no registers, so it has no frames) and restores the previous
+      selection afterwards.  Its frames get ids from ForeignFrameBase up,
+      one per frame, recorded with their thread until the next stop.
+    * scopes, variables and evaluate take no threadId in DAP.  A frame id
+      from ForeignFrameBase up names its thread and index in that record;
+      the references of such a frame's scopes start at ForeignRefBase, three
+      per frame (Locals, Arguments, Globals).  Other frame ids keep their
+      meaning.
+    * an unknown thread id (or id 0) is an error response; a fibre that
+      SelectFibre refuses gives an empty frame list (totalFrames 0), an
+      empty scope list is not sent, and its variables are empty.
+    * without a fibre table threadId is ignored, as before.
 
   Custom request pdrFibres (fibre table only; "no fibre table" otherwise).
   Arguments, all optional:
@@ -61,6 +83,10 @@ uses
 type
   TDapSend = procedure(const AJson: String) of object;
 
+  { What EnterThread found for a thread: selected, selected but without
+    frames (a fibre SelectFibre refuses), or no such thread }
+  TThreadEntry = (teReady, teEmpty, teUnknown);
+
   TDapSession = class
   private
     FBackend: IDebugBackend;
@@ -73,6 +99,10 @@ type
     { Breakpoint handles per source path, replaced by each setBreakpoints. }
     FBreakpoints: TDictionary<string, TList<Int>>;
     FLock: TCriticalSection;
+    { The thread and index of each frame given a foreign frame id since the
+      last stop; the position is the frame id minus ForeignFrameBase }
+    FForeignTid: TList<Int>;
+    FForeignIdx: TList<Int>;
     procedure Send(AMessage: TJSONObject);
     procedure Respond(ARequest: TJSONObject; ABody: TJSONObject);
     procedure Fail(ARequest: TJSONObject; const AMessage: String);
@@ -92,6 +122,17 @@ type
     procedure DoDisconnect(R: TJSONObject);
     procedure DoSetExceptionBreakpoints(R: TJSONObject);
     procedure DoPause(R: TJSONObject);
+    function TableReady: Boolean;
+    function StopThread: Int;
+    function EnterThread(ATid: Int; out APrev: UInt64; out AError: String): TThreadEntry;
+    procedure LeaveThread(APrev: UInt64);
+    function ForeignFrameId(ATid, AIndex: Int): Int;
+    function ForeignPosition(AFrameId: Int): Int;
+    function FramesOfThread(ATid: Int; out AFrames: TStackFrameArray; out AError: String): Boolean;
+    function LocalsOfThread(ATid, AIndex: Int; AGlobals: Boolean; out AVars: TVariableValueArray;
+      out AError: String): Boolean;
+    function EvaluateOfThread(ATid, AIndex: Int; const AExpr: String; out AValue: TVariableValue;
+      out AError: String): Boolean;
   public
     constructor Create(ABackend: IDebugBackend; ASend: TDapSend);
     destructor Destroy; override;
@@ -121,6 +162,10 @@ const
   SummaryThreadId = 0;
   { First id of the OS-thread range (see the unit comment) }
   OsThreadIdBase = 1073741824;
+  { First frame id of a frame on a thread other than the stop thread, and
+    the first variables reference of such a frame (three per frame) }
+  ForeignFrameBase = 4000000000;
+  ForeignRefBase = 8000000000;
 
 function Args(R: TJSONObject): TJSONObject;
 var
@@ -278,10 +323,14 @@ begin
   FThreadCap := DefaultThreadCap;
   FBreakpoints := TDictionary<string, TList<Int>>.Create();
   FLock := TCriticalSection.Create();
+  FForeignTid := TList<Int>.Create();
+  FForeignIdx := TList<Int>.Create();
 end;
 
 destructor TDapSession.Destroy;
 begin
+  FForeignTid.Free();
+  FForeignIdx.Free();
   FBreakpoints.Free();
   FLock.Free();
   inherited Destroy();
@@ -344,6 +393,9 @@ procedure TDapSession.ReportStop(const AStop: TStopInfo);
 var
   B: TJSONObject;
 begin
+  { Frame ids given out before this stop are not valid after it }
+  FForeignTid.Clear();
+  FForeignIdx.Clear();
   if AStop.Reason = srExited then
   begin
     B := TJSONObject.Create();
@@ -362,7 +414,7 @@ begin
   end;
   if AStop.Text <> '' then
     B.Add('text', AStop.Text);
-  B.Add('threadId', 1);
+  B.Add('threadId', StopThread());
   B.Add('allThreadsStopped', True);
   Event('stopped', B);
 end;
@@ -590,19 +642,233 @@ begin
   Respond(R, B);
 end;
 
+{ True when a fibre table is attached and readable }
+function TDapSession.TableReady: Boolean;
+var
+  T: IFibreTable;
+begin
+  T := FBackend.FibreTable();
+  Result := (T <> nil) and (T.Status() = ftsOk);
+end;
+
+{ The thread id of the stop (see the unit comment): a fibre whose context
+  is active on the stop thread, else the OS thread's range id, else 1 }
+function TDapSession.StopThread: Int;
+var
+  Table: IFibreTable;
+  Tid, Ctx, OsT, Ctx2: UInt64;
+  I, N: Int;
+  E: TFibreEntry;
+begin
+  Result := 1;
+  if not TableReady() then
+    Exit;
+  Table := FBackend.FibreTable();
+  Tid := FBackend.StopThreadId();
+  if Tid = 0 then
+    Exit;
+  Ctx := Table.CurrentContextOfThread(Tid);
+  if Ctx = 0 then
+  begin
+    for I := 0 to Table.ThreadCount() - 1 do
+      if Table.ThreadEntry(I, OsT, Ctx2) and (OsT = Tid) then
+      begin
+        Result := OsThreadIdBase + I;
+        Exit;
+      end;
+    Exit;
+  end;
+  N := Table.FibreCount();
+  for I := 0 to N - 1 do
+    if Table.GetFibre(I, E) and InUse(E) and (E.Context = Ctx) then
+    begin
+      Result := Int(E.Id);
+      Exit;
+    end;
+end;
+
+{ Select the frames of thread ATid: a fibre id, or an OS-thread range id.
+  The previous selection is returned in APrev and must be given back to
+  LeaveThread. }
+function TDapSession.EnterThread(ATid: Int; out APrev: UInt64; out AError: String): TThreadEntry;
+var
+  Table: IFibreTable;
+  E: TFibreEntry;
+  OsT, Ctx: UInt64;
+  Pos: Int;
+begin
+  Result := teUnknown;
+  AError := 'unknown thread id ' + IntToStr(ATid);
+  APrev := FBackend.SelectedFibreId();
+  Table := FBackend.FibreTable();
+  if ATid >= OsThreadIdBase then
+  begin
+    Pos := ATid - OsThreadIdBase;
+    if not Table.ThreadEntry(Pos, OsT, Ctx) or (Ctx <> 0) then
+      Exit;
+    AError := '';
+    { The stop thread's own frames: the default selection }
+    if (OsT <> 0) and (OsT = FBackend.StopThreadId()) then
+    begin
+      if FBackend.SelectFibre(UInt64(0)) then
+        Result := teReady;
+    end
+    else
+      Result := teEmpty;
+    Exit;
+  end;
+  if (ATid > 0) and Table.EntryByID(UInt64(ATid), E) and InUse(E) then
+  begin
+    AError := '';
+    if FBackend.SelectFibre(UInt64(ATid)) then
+      Result := teReady
+    else
+      Result := teEmpty;
+  end;
+end;
+
+{ Give back the selection that EnterThread replaced }
+procedure TDapSession.LeaveThread(APrev: UInt64);
+begin
+  if not FBackend.SelectFibre(APrev) then
+    FBackend.SelectFibre(UInt64(0));
+end;
+
+{ The frame id of frame AIndex of thread ATid; the frame is recorded }
+function TDapSession.ForeignFrameId(ATid, AIndex: Int): Int;
+begin
+  FForeignTid.Add(ATid);
+  FForeignIdx.Add(AIndex);
+  Result := ForeignFrameBase + FForeignTid.Count - 1;
+end;
+
+{ The record position of a foreign frame id, or -1 when it is not one }
+function TDapSession.ForeignPosition(AFrameId: Int): Int;
+begin
+  Result := -1;
+  if (AFrameId >= ForeignFrameBase) and (AFrameId - ForeignFrameBase < FForeignTid.Count) then
+    Result := AFrameId - ForeignFrameBase;
+end;
+
+{ The frames of thread ATid; ATid -1 is the current selection.  False with
+  AError for an unknown thread. }
+function TDapSession.FramesOfThread(ATid: Int; out AFrames: TStackFrameArray;
+  out AError: String): Boolean;
+var
+  Prev: UInt64;
+  Entry: TThreadEntry;
+begin
+  Result := True;
+  AFrames := nil;
+  AError := '';
+  if (ATid < 0) or not TableReady() then
+  begin
+    AFrames := FBackend.Frames();
+    Exit;
+  end;
+  Entry := EnterThread(ATid, Prev, AError);
+  if Entry = teUnknown then
+    Exit(False);
+  try
+    if Entry = teReady then
+      AFrames := FBackend.Frames();
+  finally
+    LeaveThread(Prev);
+  end;
+end;
+
+{ The locals, or the globals, seen from frame AIndex of thread ATid; ATid
+  -1 is the current selection.  False with AError for an unknown thread. }
+function TDapSession.LocalsOfThread(ATid, AIndex: Int; AGlobals: Boolean;
+  out AVars: TVariableValueArray; out AError: String): Boolean;
+var
+  Prev: UInt64;
+  Entry: TThreadEntry;
+begin
+  Result := True;
+  AVars := nil;
+  AError := '';
+  if (ATid < 0) or not TableReady() then
+  begin
+    if AGlobals then
+      AVars := FBackend.Globals()
+    else
+      AVars := FBackend.Locals(AIndex);
+    Exit;
+  end;
+  Entry := EnterThread(ATid, Prev, AError);
+  if Entry = teUnknown then
+    Exit(False);
+  try
+    if Entry = teReady then
+    begin
+      if AGlobals then
+        AVars := FBackend.Globals()
+      else
+        AVars := FBackend.Locals(AIndex);
+    end;
+  finally
+    LeaveThread(Prev);
+  end;
+end;
+
+{ Evaluate in frame AIndex of thread ATid; ATid -1 is the current
+  selection.  False with AError for an unknown thread. }
+function TDapSession.EvaluateOfThread(ATid, AIndex: Int; const AExpr: String;
+  out AValue: TVariableValue; out AError: String): Boolean;
+var
+  Prev: UInt64;
+  Entry: TThreadEntry;
+begin
+  Result := True;
+  AError := '';
+  AValue.IsValid := False;
+  if (ATid < 0) or not TableReady() then
+  begin
+    AValue := FBackend.Evaluate(AIndex, AExpr);
+    Exit;
+  end;
+  Entry := EnterThread(ATid, Prev, AError);
+  if Entry = teUnknown then
+    Exit(False);
+  try
+    if Entry = teReady then
+      AValue := FBackend.Evaluate(AIndex, AExpr);
+  finally
+    LeaveThread(Prev);
+  end;
+end;
+
 procedure TDapSession.DoStackTrace(R: TJSONObject);
 var
   Frames: TStackFrameArray;
   L: TJSONArray;
   F, Src, B: TJSONObject;
-  I: Int;
+  I, Tid: Int;
+  Err: String;
 begin
-  Frames := FBackend.Frames();
+  { threadId is used only with a fibre table; the stop thread keeps the
+    default frame ids }
+  Tid := -1;
+  if TableReady() then
+  begin
+    Tid := JInt(Args(R), 'threadId', -1);
+    if Tid = StopThread() then
+      Tid := -1;
+  end;
+  if not FramesOfThread(Tid, Frames, Err) then
+  begin
+    Fail(R, Err);
+    Exit;
+  end;
   L := TJSONArray.Create();
   for I := 0 to High(Frames) do
   begin
     F := TJSONObject.Create();
-    F.Add('id', I);
+    if Tid >= 0 then
+      F.Add('id', ForeignFrameId(Tid, I))
+    else
+      F.Add('id', I);
     F.Add('name', Frames[I].FunctionName);
     if Frames[I].HasLine then
     begin
@@ -628,23 +894,43 @@ procedure TDapSession.DoScopes(R: TJSONObject);
 var
   S, B: TJSONObject;
   L: TJSONArray;
+  Frame, Pos, ArgsRef, LocalsRef, GlobalsRef: Int;
 begin
+  Frame := JInt(Args(R), 'frameId', 0);
+  if Frame >= ForeignFrameBase then
+  begin
+    Pos := ForeignPosition(Frame);
+    if Pos < 0 then
+    begin
+      Fail(R, 'unknown frame id ' + IntToStr(Frame));
+      Exit;
+    end;
+    LocalsRef := ForeignRefBase + 3 * Pos;
+    ArgsRef := LocalsRef + 1;
+    GlobalsRef := LocalsRef + 2;
+  end
+  else
+  begin
+    ArgsRef := ArgumentsReference + Frame;
+    LocalsRef := Frame + 1;
+    GlobalsRef := GlobalsReference;
+  end;
   L := TJSONArray.Create();
   S := TJSONObject.Create();
   S.Add('name', 'Arguments');
   S.Add('presentationHint', 'arguments');
-  S.Add('variablesReference', ArgumentsReference + JInt(Args(R), 'frameId', 0));
+  S.Add('variablesReference', ArgsRef);
   S.Add('expensive', False);
   L.Add(S);
   S := TJSONObject.Create();
   S.Add('name', 'Locals');
   S.Add('presentationHint', 'locals');
-  S.Add('variablesReference', JInt(Args(R), 'frameId', 0) + 1);
+  S.Add('variablesReference', LocalsRef);
   S.Add('expensive', False);
   L.Add(S);
   S := TJSONObject.Create();
   S.Add('name', 'Globals');
-  S.Add('variablesReference', GlobalsReference);
+  S.Add('variablesReference', GlobalsRef);
   S.Add('expensive', False);
   L.Add(S);
   B := TJSONObject.Create();
@@ -654,39 +940,67 @@ end;
 
 procedure TDapSession.DoVariables(R: TJSONObject);
 var
-  Ref, I: Int;
-  Arguments: Boolean;
+  Ref, I, Pos, Tid, Index, Kind: Int;
+  Arguments, Globals, Ok: Boolean;
   Vars: TVariableValueArray;
   L: TJSONArray;
   V, B: TJSONObject;
+  Err: String;
 begin
   Ref := JInt(Args(R), 'variablesReference', 0);
   L := TJSONArray.Create();
-  if Ref > 0 then
+  Vars := nil;
+  Arguments := False;
+  Globals := False;
+  Ok := True;
+  if Ref >= ForeignRefBase then
+  begin
+    Pos := (Ref - ForeignRefBase) div 3;
+    Kind := (Ref - ForeignRefBase) mod 3;
+    if (Pos < 0) or (Pos >= FForeignTid.Count) then
+    begin
+      L.Free();
+      Fail(R, 'unknown variables reference ' + IntToStr(Ref));
+      Exit;
+    end;
+    Tid := FForeignTid[Pos];
+    Index := FForeignIdx[Pos];
+    Arguments := Kind = 1;
+    Globals := Kind = 2;
+    Ok := LocalsOfThread(Tid, Index, Globals, Vars, Err);
+  end
+  else if Ref > 0 then
   begin
     { A frame's parameters (Arguments) and its other locals (Locals) are
       one list from the engine, split by IsParameter. }
     Arguments := Ref >= ArgumentsReference;
-    if Ref = GlobalsReference then
+    Globals := Ref = GlobalsReference;
+    if Globals then
       Vars := FBackend.Globals()
     else if Arguments then
       Vars := FBackend.Locals(Ref - ArgumentsReference)
     else
       Vars := FBackend.Locals(Ref - 1);
-    for I := 0 to High(Vars) do
+  end;
+  if not Ok then
+  begin
+    L.Free();
+    Fail(R, Err);
+    Exit;
+  end;
+  for I := 0 to High(Vars) do
+  begin
+    if Globals or (Vars[I].IsParameter = Arguments) then
     begin
-      if (Ref = GlobalsReference) or (Vars[I].IsParameter = Arguments) then
-      begin
-        V := TJSONObject.Create();
-        V.Add('name', Vars[I].Name);
-        if Vars[I].IsValid then
-          V.Add('value', Vars[I].Value)
-        else
-          V.Add('value', '<unavailable>');
-        V.Add('type', Vars[I].TypeName);
-        V.Add('variablesReference', 0);
-        L.Add(V);
-      end;
+      V := TJSONObject.Create();
+      V.Add('name', Vars[I].Name);
+      if Vars[I].IsValid then
+        V.Add('value', Vars[I].Value)
+      else
+        V.Add('value', '<unavailable>');
+      V.Add('type', Vars[I].TypeName);
+      V.Add('variablesReference', 0);
+      L.Add(V);
     end;
   end;
   B := TJSONObject.Create();
@@ -698,11 +1012,30 @@ procedure TDapSession.DoEvaluate(R: TJSONObject);
 var
   V: TVariableValue;
   B: TJSONObject;
+  Frame, Pos: Int;
+  Expr, Err: String;
 begin
-  V := FBackend.Evaluate(JInt(Args(R), 'frameId', 0), JStr(Args(R), 'expression'));
+  Frame := JInt(Args(R), 'frameId', 0);
+  Expr := JStr(Args(R), 'expression');
+  if Frame >= ForeignFrameBase then
+  begin
+    Pos := ForeignPosition(Frame);
+    if Pos < 0 then
+    begin
+      Fail(R, 'unknown frame id ' + IntToStr(Frame));
+      Exit;
+    end;
+    if not EvaluateOfThread(FForeignTid[Pos], FForeignIdx[Pos], Expr, V, Err) then
+    begin
+      Fail(R, Err);
+      Exit;
+    end;
+  end
+  else
+    V := FBackend.Evaluate(Frame, Expr);
   if not V.IsValid then
   begin
-    Fail(R, 'cannot evaluate ' + JStr(Args(R), 'expression'));
+    Fail(R, 'cannot evaluate ' + Expr);
     Exit;
   end;
   B := TJSONObject.Create();

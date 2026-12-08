@@ -1157,7 +1157,7 @@ Thread ids:
 * A fibre's DAP `threadId` is its fibre table `Id`.  Ids are never 0 and are not reused, so an id is stable while the fibre exists.  The fibre ids are taken to be below 1073741824, the start of the OS-thread range.
 * An OS thread that runs no fibre (its per-thread table entry has `ActiveCtx` 0) has the id 1073741824 plus its position in the per-thread table.  The id holds while the program stays stopped; the next stop may renumber it.
 * The summary entry has id `0`.  It is not a thread.
-* Limitation until the stopped-event mapping lands: the `stopped` event still reports `threadId` 1, whatever fibre or thread hit the stop.
+* The `stopped` event carries the `threadId` of the thread the program stopped on (see below).
 
 `threads` response:
 
@@ -1198,7 +1198,24 @@ Response body:
 
 `total` counts the fibres that match `state`, not the ones returned.  Fibres are named by the table's name field when they have one, and `fibre <id>` otherwise.
 
-`stackTrace`, `scopes` and `variables` do not yet use the `threadId` of a fibre.
+=== Stack frames, scopes and variables by thread
+
+The `stopped` event reports the thread the program stopped on.  The fibre is the one whose context is active on the stop thread: the stop thread's per-thread entry gives its active context, and the fibre table entry whose `Context` is that context gives the fibre's `Id`.  When the stop thread runs no fibre, the event reports its OS-thread id from the range above.  Without a fibre table, when the stop thread is unknown, or when nothing matches, the event reports `threadId` 1.
+
+`stackTrace` takes a `threadId`; with a fibre table it selects the thread before reading its frames and restores the previous selection afterwards:
+
+* the stop thread, or no `threadId` at all: the frames of the current selection, with frame ids equal to their index, as before;
+* any other fibre: the fibre is selected.  A running fibre on another OS thread, or a fibre whose saved registers are not valid, cannot be selected; its `stackTrace` answers success with an empty `stackFrames` and `totalFrames` 0;
+* any other OS thread (one that runs no fibre): it has no registers readable, so its `stackTrace` is empty in the same way;
+* an id that is not in the table, the summary id `0`, or an OS-range id past the per-thread table is an error response.
+
+Frames of a thread other than the stop thread get frame ids from 4000000000 up, one per frame, recorded with their thread until the next stop.
+
+`scopes` and `variables` have no `threadId` in DAP, so they follow the frame id.  The scopes of a frame from that range have variables references from 8000000000 up, three per frame (Locals, Arguments, Globals); `variables` on them selects the frame's thread for the read, then restores the selection.  The scopes of other frames are as before.  `evaluate` takes the same frame ids and selects the thread the same way.  A frame id that is not recorded is an error response.
+
+Without a fibre table `threadId` is ignored, and the requests answer exactly as they did before.
+
+Limitation: a frame or scope id is valid only until the next stop.  A client that keeps ids across a resume gets an error response, not the frames of a new stop.
 
 == Architecture Notes
 
