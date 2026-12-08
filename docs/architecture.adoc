@@ -58,6 +58,9 @@ The hexagonal core — domain logic and port interfaces.
 
 | `pdr_symbols.pas`
 | Symbol resolution helpers
+
+| `pdr_fibres.pas`
+| `TFibreTableReader`, the implementation of the `IFibreTable` port. It reads the fibre table and the per-thread table that the Blaise runtime publishes in process memory, through `IProcessController.ReadMemory` only, and offers the fibres, the active slot context of an OS thread and the slot block base of a context. Reads are lazy and cached until `Invalidate` (the engine calls it on every resume). It never raises: a missing table or an unknown table version gives empty results and a status message. The unit also holds `TFakeFibreTable` and `TFakeProcessMemory`, test support that builds a table in the real layout in a memory buffer.
 |===
 
 The core depends only on the port interfaces, never on concrete adapter implementations. This is the central tenet of the hexagonal architecture.
@@ -125,6 +128,8 @@ The port interfaces are defined in `pdr_ports.pas`:
 `IDebugInfoReader`:: An outbound port. Provides access to debug information: type lookup, variable lookup, scope resolution, line-to-address mapping, and function scope queries. The core engine calls this port; the OPDF adapter implements it.
 
 `IProcessController`:: An outbound port. Provides process control and memory access: launch, attach, continue, step, read/write memory, get/set registers, breakpoint management. The core engine and type system call this port; the Linux ptrace adapter implements it.
+
+`IFibreTable`:: An outbound port. Reads the runtime-published fibre table. The table's addresses come from `IDebugInfoReader.FindFibreTableLocator`, which returns False when the program has no locator record; callers then show no fibre information. The locator's addresses, `TlsTemplateAddr` included, have the load slide applied, and a fibre-local variable's `LocationData` gets the same slide, so only the difference `LocationData - TlsTemplateAddr` is used, never an absolute value. The tests are in `tests/fibre-table`.
 
 `IArchAdapter`:: An outbound port. Provides architecture-specific behaviour such as calling conventions and register mappings.
 

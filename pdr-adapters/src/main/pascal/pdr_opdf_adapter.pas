@@ -187,6 +187,7 @@ type
     function FindUnwindEntry(Address: UInt64; out Entry: TUnwindEntry): Boolean;
     function FindRuntimeHelper(Kind: TRuntimeHelperKind;
       out Address: UInt64): Boolean;
+    function FindFibreTableLocator(out Locator: TFibreTableLocator): Boolean;
   end;
 
 implementation
@@ -2195,6 +2196,13 @@ begin
   Result := FLoaded and FRuntimeHelperSet[Kind];
   if Result then
     Address := FRuntimeHelperAddr[Kind];
+end;
+
+{ Stub: no locator is stored yet.  Replaced by card E2. }
+function TOPDFReaderAdapter.FindFibreTableLocator(
+  out Locator: TFibreTableLocator): Boolean;
+begin
+  Result := False;
 end;
 
 end.
