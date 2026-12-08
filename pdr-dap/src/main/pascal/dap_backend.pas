@@ -24,6 +24,10 @@ type
     Reason: TStopReason;
     { Exception class and message, for srException. }
     Text: String;
+    { For a step that ended because the fibre it followed exited or was
+      cancelled before the step completed: the engine's message, else ''.
+      It belongs to this stop only, so it is reported once. }
+    StepMessage: String;
     ExitCode: Int;
   end;
 
@@ -77,6 +81,7 @@ function StopInfo(AReason: TStopReason; const AText: String; AExitCode: Int): TS
 begin
   Result.Reason := AReason;
   Result.Text := AText;
+  Result.StepMessage := '';
   Result.ExitCode := AExitCode;
 end;
 

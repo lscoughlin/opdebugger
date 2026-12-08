@@ -41,6 +41,11 @@
   OsThreadIdBase + position when the stop thread runs no fibre; 1 when
   there is no fibre table, the stop thread is unknown, or it matches
   nothing.
+  A step that ended because the fibre it followed exited or was cancelled
+  before the step completed (IDebugBackend's StopInfo.StepMessage) sends an
+  output event, category console, with the message, before its stopped
+  event; that stopped event's text is the message too.  Other stops send
+  no output event.
 
   Requests stackTrace, scopes, variables and evaluate on a thread:
     * stackTrace takes threadId.  The stop thread (and an absent threadId)
@@ -396,6 +401,15 @@ begin
   { Frame ids given out before this stop are not valid after it }
   FForeignTid.Clear();
   FForeignIdx.Clear();
+  { The engine's explanation of a step that ended early goes to the console
+    first, so it precedes the stopped event it explains (or the exit) }
+  if AStop.StepMessage <> '' then
+  begin
+    B := TJSONObject.Create();
+    B.Add('category', 'console');
+    B.Add('output', AStop.StepMessage + #10);
+    Event('output', B);
+  end;
   if AStop.Reason = srExited then
   begin
     B := TJSONObject.Create();
@@ -413,7 +427,9 @@ begin
     srPause: B.Add('reason', 'pause');
   end;
   if AStop.Text <> '' then
-    B.Add('text', AStop.Text);
+    B.Add('text', AStop.Text)
+  else if AStop.StepMessage <> '' then
+    B.Add('text', AStop.StepMessage);
   B.Add('threadId', StopThread());
   B.Add('allThreadsStopped', True);
   Event('stopped', B);

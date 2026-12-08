@@ -189,6 +189,7 @@ begin
     SetRunning(False);
   end;
   Result := StopAfter(Ok, True);
+  Result.StepMessage := FEngine.FibreStepMessage;
 end;
 
 function TEngineBackend.StepIn: TStopInfo;
@@ -202,6 +203,7 @@ begin
     SetRunning(False);
   end;
   Result := StopAfter(Ok, True);
+  Result.StepMessage := FEngine.FibreStepMessage;
 end;
 
 function TEngineBackend.StepOut: TStopInfo;
@@ -215,6 +217,7 @@ begin
     SetRunning(False);
   end;
   Result := StopAfter(Ok, True);
+  Result.StepMessage := FEngine.FibreStepMessage;
 end;
 
 function TEngineBackend.Frames: TStackFrameArray;
