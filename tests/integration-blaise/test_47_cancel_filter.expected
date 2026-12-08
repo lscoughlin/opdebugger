@@ -1,0 +1,10 @@
+Exception: EKaboom — 'boom'
+  raised at test_47_cancel_filter.pas:21
+[CALLSTACK]
+#1 Detonate at test_47_cancel_filter.pas:21
+#2 main at test_47_cancel_filter.pas:35
+Exception: EFiberCancelled — 'cancelled'
+  raised at test_47_cancel_filter.pas:16
+[CALLSTACK]
+#1 Cancel at test_47_cancel_filter.pas:16
+#2 main at test_47_cancel_filter.pas:41
