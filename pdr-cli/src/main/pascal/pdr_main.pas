@@ -175,7 +175,7 @@ begin
   else
     WriteLn('Exception: ', Exc.ClassName, ' — (no message)');
   if Exc.SourceFile <> '' then
-    WriteLn('  raised at ', Exc.SourceFile, ':', Exc.SourceLine)
+    WriteLn('  raised at ', ExtractFileName(Exc.SourceFile), ':', Exc.SourceLine)
   else if Exc.RaiseAddr <> 0 then
     WriteLn('  raised at $', IntToHex(Exc.RaiseAddr, 16));
 end;
