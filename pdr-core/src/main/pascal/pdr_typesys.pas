@@ -7,6 +7,14 @@
 
   This unit implements the type evaluation system using the Strategy pattern.
   Type evaluators are responsible for reading and formatting values of specific types.
+
+  Fibre-local variables (OPDF LocationExpr = 6) are resolved in TTypeSystem:
+  address = SlotBlock(context) + (LocationData - TlsTemplateAddr), where the
+  context is SelectedFibre or the stopped thread's current context, read
+  through the FibreTable port.  Without a table, a template address or a
+  context the value text is NO_FIBRE_CONTEXT_TEXT and no address is reported.
+  Callers set FibreTable, TlsTemplateAddr, SelectedFibre and StoppedOsThread.
+  Not thread-safe: the debugger is one thread.
 }
 unit pdr_typesys;
 
@@ -15,6 +23,12 @@ interface
 uses
   Classes, SysUtils, Generics.Collections, Encoding.Utf16, opdf_types,
   opdf_demangle, pdr_ports;
+
+const
+  { The value text of a fibre-local variable (LocationExpr = 6) that has no
+    address: no fibre table, no template address, no selected or current
+    context.  Never an address. }
+  NO_FIBRE_CONTEXT_TEXT = '<no fibre context>';
 
 type
   { Forward declarations }
@@ -153,9 +167,19 @@ type
     FEvalDepth: Int;
     FOverrideRBP: UInt64;
     FOverrideRIP: UInt64;
+    FFibreTable: IFibreTable;
+    FTlsTemplateAddr: UInt64;
+    FSelectedFibre: UInt64;
+    FStoppedOsThread: UInt64;
 
     function GetEffectiveRBP: UInt64;
     function GetEffectiveRIP: UInt64;
+
+    { Address of a fibre-local variable (LocationExpr = 6): the slot block base
+      of the selected context plus (LocationData - TlsTemplateAddr).  False,
+      with Address 0, when there is no table, no template address, or no
+      context to take the base from. }
+    function FibreLocalAddress(LocationData: Int64; out Address: UInt64): Boolean;
 
     { Resolve dot-notation field access (e.g. MyShape.FName) }
     function ResolveFieldAccess(const BaseName, FieldPath: String): TVariableValue;
@@ -200,6 +224,29 @@ type
 
     property OverrideRBP: UInt64 read FOverrideRBP write FOverrideRBP;
     property OverrideRIP: UInt64 read FOverrideRIP write FOverrideRIP;
+
+    { The fibre table port used for LocationExpr = 6 variables.  Nil: such a
+      variable shows NO_FIBRE_CONTEXT_TEXT.  Set by the engine. }
+    property FibreTable: IFibreTable read FFibreTable write FFibreTable;
+
+    { The TLS template address from the table locator (TFibreTableLocator.
+      TlsTemplateAddr), with the same load slide as the LocationData of the
+      variables.  0 when the program has no locator; kind 6 then shows
+      NO_FIBRE_CONTEXT_TEXT.  Set by the engine. }
+    property TlsTemplateAddr: UInt64 read FTlsTemplateAddr write FTlsTemplateAddr;
+
+    { The fibre whose slot block a kind 6 variable is read from: the Id of a
+      fibre table entry (ids are never reused).  0 (the default) means the
+      current context of the stopped OS thread, taken from the table's
+      per-thread table for StoppedOsThread.  An Id with no entry gives
+      NO_FIBRE_CONTEXT_TEXT.  Set by the engine. }
+    property SelectedFibre: UInt64 read FSelectedFibre write FSelectedFibre;
+
+    { The OS thread id of the stopped thread, in the numbering the per-thread
+      table uses (see IFibreTable.CurrentContextOfThread).  0 when unknown;
+      the default selection then has no context.  The ports do not expose
+      the thread id, so the engine sets this. }
+    property StoppedOsThread: UInt64 read FStoppedOsThread write FStoppedOsThread;
   end;
 
 { Format a class constant value for display }
@@ -1505,6 +1552,41 @@ begin
   end;
 end;
 
+{ Kind 6 (fibre-local threadvar).  The slot block base comes from the table
+  port: for a selected fibre its entry's SlotBlock, otherwise the SlotBlock
+  of the stopped thread's current context.  The offset is only the difference
+  of the two link-time addresses, so the load slide cancels. }
+function TTypeSystem.FibreLocalAddress(LocationData: Int64; out Address: UInt64): Boolean;
+var
+  Base: UInt64;
+  Ctx: UInt64;
+  Entry: TFibreEntry;
+  Offset: Int64;
+begin
+  Result := False;
+  Address := 0;
+  if (not Assigned(FFibreTable)) or (FTlsTemplateAddr = 0) then
+    Exit;
+  if FSelectedFibre <> 0 then
+  begin
+    if not FFibreTable.EntryByID(FSelectedFibre, Entry) then
+      Exit;
+    Base := Entry.SlotBlock;
+  end
+  else
+  begin
+    Ctx := FFibreTable.CurrentContextOfThread(FStoppedOsThread);
+    if Ctx = 0 then
+      Exit;
+    Base := FFibreTable.SlotBlockBase(Ctx);
+  end;
+  if Base = 0 then
+    Exit;
+  Offset := LocationData - Int64(FTlsTemplateAddr);
+  Address := Base + UInt64(Offset);
+  Result := True;
+end;
+
 destructor TTypeSystem.Destroy;
 begin
   FEvaluators.Free();
@@ -1756,6 +1838,15 @@ begin
     InstancePtr := FProcessController.GetTLSBase();
     if InstancePtr <> 0 then
       VarInfo.Address := InstancePtr + UInt64(Int64(VarInfo.LocationData));
+  end
+  else if VarInfo.LocationExpr = 6 then
+  begin
+    { Fibre-local threadvar: no context means no address, so no field walk }
+    if not FibreLocalAddress(VarInfo.LocationData, VarInfo.Address) then
+    begin
+      Result.Value := NO_FIBRE_CONTEXT_TEXT;
+      Exit;
+    end;
   end;
 
   { Get type info for the base variable }
@@ -1940,6 +2031,14 @@ begin
     InstancePtr := FProcessController.GetTLSBase();
     if InstancePtr <> 0 then
       VarInfo.Address := InstancePtr + UInt64(Int64(VarInfo.LocationData));
+  end
+  else if VarInfo.LocationExpr = 6 then
+  begin
+    if not FibreLocalAddress(VarInfo.LocationData, VarInfo.Address) then
+    begin
+      ErrorMsg := NO_FIBRE_CONTEXT_TEXT;
+      Exit;
+    end;
   end;
 
   if not FDebugInfoReader.FindType(VarInfo.TypeID, TypeInfo) then
@@ -2243,6 +2342,19 @@ begin
                 ': data=$', IntToHex(ComputedVarInfo.Address, 16),
                 ' high-slot=$', IntToHex(ComputedVarInfo.CompanionAddr, 16));
     end;
+  end
+  else if (VarInfo.LocationExpr = 6) then { fibre-local threadvar }
+  begin
+    { Address from the selected context's slot block.  With no context the
+      value text is NO_FIBRE_CONTEXT_TEXT and no address is reported. }
+    if not FibreLocalAddress(VarInfo.LocationData, ComputedVarInfo.Address) then
+    begin
+      Result.Value := NO_FIBRE_CONTEXT_TEXT;
+      Exit;
+    end;
+    if gVerbose then
+      WriteLn(StdErr, '[DEBUG] Computed fibre-local address for ', VarInfo.Name,
+              ': $', IntToHex(ComputedVarInfo.Address, 16));
   end;
 
   Result.Address := ComputedVarInfo.Address;

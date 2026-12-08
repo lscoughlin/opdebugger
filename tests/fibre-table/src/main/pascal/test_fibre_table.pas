@@ -9,13 +9,178 @@
   layout) and checks TFibreTableReader: fibres in different states, lazy
   reads of thousands of fibres (the reads are counted), the per-thread
   table, slot block bases, an unknown version, a missing or damaged header,
-  a locator with no table address, and invalidation.  Exit code 0 when
-  every check passes.
+  a locator with no table address, and invalidation.  Also checks the
+  fibre-local (OPDF LocationExpr = 6) resolution in TTypeSystem against the
+  fake table: the current context of a thread, a selected parked fibre, the
+  no-context text, a missing table or template address, the slide
+  independence of the offset, and that a LocationExpr = 4 variable is
+  unchanged.  Exit code 0 when every check passes.
 }
 program test_fibre_table;
 
 uses
-  SysUtils, opdf_types, pdr_ports, pdr_fibres;
+  SysUtils, opdf_types, pdr_ports, pdr_fibres, pdr_typesys;
+
+type
+  { A debug-info reader that knows one variable (Known: 'Counter' in the
+    tests, TypeID 1, an Integer) and one type.  Every other query finds
+    nothing.  Only the queries TTypeSystem makes for a variable matter. }
+  TFakeDebugInfo = class(TObject, IDebugInfoReader)
+  public
+    Known: TVariableInfo;
+    function Load(const BinaryPath: String): Boolean;
+    function FindVariable(const Name: String; out VarInfo: TVariableInfo): Boolean;
+    function FindVariableWithScope(const Name: String; RIP: UInt64;
+      out VarInfo: TVariableInfo): Boolean;
+    function FindType(TypeID: TTypeID; out TypeInfo: TTypeInfo): Boolean;
+    function GetGlobalVariables: TStringArray;
+    function GetTargetArch: TTargetArch;
+    function GetPointerSize: Byte;
+    function DynArrayLen32: Boolean;
+    function DynArrayLen64: Boolean;
+    function FindAddressByLine(const FileName: String; LineNum: UInt32;
+      out Address: UInt64): Boolean;
+    function FindLineByAddress(Address: UInt64; out LineInfo: TLineInfo): Boolean;
+    function GetFileLineEntries(const FileName: String): TLineInfoArray;
+    function FindFunctionByAddress(Address: UInt64; out FuncInfo: TFunctionInfo): Boolean;
+    function GetScopeLocals(RIP: UInt64): TVariableInfoArray;
+    function GetScopeLocalsWithParents(RIP: UInt64): TVariableInfoArray;
+    function FindFunctionByName(const Name: String;
+      out FuncInfo: TFunctionInfo): Boolean;
+    function FindConstant(const Name: String; out ConstInfo: TConstantInfo): Boolean;
+    function FindTypeByName(const Name: String; out TypeInfo: TTypeInfo): Boolean;
+    procedure SetSlide(ASlide: UInt64);
+    function FindUnwindEntry(Address: UInt64; out Entry: TUnwindEntry): Boolean;
+    function FindRuntimeHelper(Kind: TRuntimeHelperKind;
+      out Address: UInt64): Boolean;
+    function FindFibreTableLocator(out Locator: TFibreTableLocator): Boolean;
+  end;
+
+function TFakeDebugInfo.Load(const BinaryPath: String): Boolean;
+begin
+  Result := True;
+end;
+
+function TFakeDebugInfo.FindVariable(const Name: String; out VarInfo: TVariableInfo): Boolean;
+begin
+  Result := CompareText(Name, Known.Name) = 0;
+  if Result then
+    VarInfo := Known;
+end;
+
+function TFakeDebugInfo.FindVariableWithScope(const Name: String; RIP: UInt64;
+  out VarInfo: TVariableInfo): Boolean;
+begin
+  Result := FindVariable(Name, VarInfo);
+end;
+
+function TFakeDebugInfo.FindType(TypeID: TTypeID; out TypeInfo: TTypeInfo): Boolean;
+begin
+  Result := TypeID = 1;
+  if Result then
+  begin
+    TypeInfo.TypeID := 1;
+    TypeInfo.Name := 'Integer';
+    TypeInfo.Size := 4;
+    TypeInfo.IsSigned := True;
+    TypeInfo.SubKind := 0;
+    TypeInfo.Category := tcPrimitive;
+  end;
+end;
+
+function TFakeDebugInfo.GetGlobalVariables: TStringArray;
+begin
+  SetLength(Result, 0);
+end;
+
+function TFakeDebugInfo.GetTargetArch: TTargetArch;
+begin
+  Result := TTargetArch(0);
+end;
+
+function TFakeDebugInfo.GetPointerSize: Byte;
+begin
+  Result := 8;
+end;
+
+function TFakeDebugInfo.DynArrayLen32: Boolean;
+begin
+  Result := False;
+end;
+
+function TFakeDebugInfo.DynArrayLen64: Boolean;
+begin
+  Result := False;
+end;
+
+function TFakeDebugInfo.FindAddressByLine(const FileName: String; LineNum: UInt32;
+  out Address: UInt64): Boolean;
+begin
+  Address := 0;
+  Result := False;
+end;
+
+function TFakeDebugInfo.FindLineByAddress(Address: UInt64; out LineInfo: TLineInfo): Boolean;
+begin
+  Result := False;
+end;
+
+function TFakeDebugInfo.GetFileLineEntries(const FileName: String): TLineInfoArray;
+begin
+  SetLength(Result, 0);
+end;
+
+function TFakeDebugInfo.FindFunctionByAddress(Address: UInt64; out FuncInfo: TFunctionInfo): Boolean;
+begin
+  Result := False;
+end;
+
+function TFakeDebugInfo.GetScopeLocals(RIP: UInt64): TVariableInfoArray;
+begin
+  SetLength(Result, 0);
+end;
+
+function TFakeDebugInfo.GetScopeLocalsWithParents(RIP: UInt64): TVariableInfoArray;
+begin
+  SetLength(Result, 0);
+end;
+
+function TFakeDebugInfo.FindFunctionByName(const Name: String;
+  out FuncInfo: TFunctionInfo): Boolean;
+begin
+  Result := False;
+end;
+
+function TFakeDebugInfo.FindConstant(const Name: String; out ConstInfo: TConstantInfo): Boolean;
+begin
+  Result := False;
+end;
+
+function TFakeDebugInfo.FindTypeByName(const Name: String; out TypeInfo: TTypeInfo): Boolean;
+begin
+  Result := False;
+end;
+
+procedure TFakeDebugInfo.SetSlide(ASlide: UInt64);
+begin
+end;
+
+function TFakeDebugInfo.FindUnwindEntry(Address: UInt64; out Entry: TUnwindEntry): Boolean;
+begin
+  Result := False;
+end;
+
+function TFakeDebugInfo.FindRuntimeHelper(Kind: TRuntimeHelperKind;
+  out Address: UInt64): Boolean;
+begin
+  Address := 0;
+  Result := False;
+end;
+
+function TFakeDebugInfo.FindFibreTableLocator(out Locator: TFibreTableLocator): Boolean;
+begin
+  Result := False;
+end;
 
 var
   Passed: Int = 0;
@@ -297,6 +462,120 @@ begin
   T.Free();
 end;
 
+function MakeFibreVar(const AName: String; AExpr: Byte; AData: Int64): TVariableInfo;
+begin
+  Result := EmptyVariableInfo();
+  Result.Name := AName;
+  Result.TypeID := 1;
+  Result.LocationExpr := AExpr;
+  Result.LocationData := AData;
+end;
+
+procedure TestFibreLocal;
+var
+  T: TFakeFibreTable;
+  Tbl: IFibreTable;
+  Fake: TFakeDebugInfo;
+  TS: TTypeSystem;
+  V, V4: TVariableValue;
+  FI: TVariableInfo;
+  Found: Boolean;
+  Err: String;
+  Tls, Slide, Base0, Base1: UInt64;
+  NoCtx: String;
+begin
+  WriteLn('fibre-local (LocationExpr = 6) variables');
+  NoCtx := NO_FIBRE_CONTEXT_TEXT;
+  T := TFakeFibreTable.Create(8, 4, 64);
+  T.AddFibre(100, FIBRE_STATE_RUNNING, FIBRE_FLAG_ROOT, 'main');   { index 0 }
+  T.AddFibre(101, FIBRE_STATE_READY, 0, 'worker');                  { index 1, parked }
+  T.AddThread(501, T.ContextOf(0), T.ContextOf(0), 0);
+  Base0 := T.SlotBlockOf(0);
+  Base1 := T.SlotBlockOf(1);
+  T.Memory.PutU32(Base0 + $10, 42);
+  T.Memory.PutU32(Base1 + $10, 7);
+  Tls := T.Locator().TlsTemplateAddr;
+  Tbl := NewReader(T);
+
+  Fake := TFakeDebugInfo.Create();
+  Fake.Known := MakeFibreVar('Counter', 6, Int64(Tls + $10));
+  TS := TTypeSystem.Create(T.Memory, Fake);
+  TS.RegisterEvaluator(TPrimitiveEvaluator.Create());
+  TS.FibreTable := Tbl;
+  TS.TlsTemplateAddr := Tls;
+  TS.StoppedOsThread := 501;
+
+  { the current context of the stopped thread }
+  V := TS.EvaluateVariableInfo(Fake.Known);
+  Check('current context: address = slot block + offset', V.Address = Base0 + $10,
+    'got ' + IntToHex(V.Address, 16));
+  Check('current context: value read from the slot block', V.Value = '42', V.Value);
+  V := TS.EvaluateVariable('Counter');
+  Check('current context: by name', V.Value = '42', V.Value);
+
+  { a selected parked fibre: its entry's slot block }
+  TS.SelectedFibre := 101;
+  V := TS.EvaluateVariableInfo(Fake.Known);
+  Check('selected parked fibre: address', V.Address = Base1 + $10,
+    'got ' + IntToHex(V.Address, 16));
+  Check('selected parked fibre: value', V.Value = '7', V.Value);
+  TS.SelectedFibre := 0;
+
+  { the offset is a difference: adding the same slide to both addresses changes nothing }
+  Slide := $5000;
+  Fake.Known.LocationData := Int64(Tls + $10 + Slide);
+  TS.TlsTemplateAddr := Tls + Slide;
+  V := TS.EvaluateVariableInfo(Fake.Known);
+  Check('slide cancels in the offset', (V.Address = Base0 + $10) and (V.Value = '42'),
+    'got ' + IntToHex(V.Address, 16) + ' ' + V.Value);
+  Fake.Known.LocationData := Int64(Tls + $10);
+  TS.TlsTemplateAddr := Tls;
+
+  { no context: the thread has no entry in the per-thread table }
+  TS.StoppedOsThread := 999;
+  V := TS.EvaluateVariableInfo(Fake.Known);
+  Check('no context: text', V.Value = NoCtx, V.Value);
+  Check('no context: no address', V.Address = 0, 'got ' + IntToHex(V.Address, 16));
+  V := TS.EvaluateVariable('Counter.x');
+  Check('no context: field access text', V.Value = NoCtx, V.Value);
+  Found := TS.ResolveFieldAddress('Counter', 'x', FI, Err);
+  Check('no context: ResolveFieldAddress', (not Found) and (Err = NoCtx), Err);
+  TS.StoppedOsThread := 501;
+
+  { a selected fibre id with no entry }
+  TS.SelectedFibre := 4242;
+  V := TS.EvaluateVariableInfo(Fake.Known);
+  Check('unknown selected fibre: text', V.Value = NoCtx, V.Value);
+  TS.SelectedFibre := 0;
+
+  { no table }
+  TS.FibreTable := nil;
+  V := TS.EvaluateVariableInfo(Fake.Known);
+  Check('no table: text', V.Value = NoCtx, V.Value);
+  Check('no table: no address', V.Address = 0, 'got ' + IntToHex(V.Address, 16));
+  TS.FibreTable := Tbl;
+
+  { no template address in the locator }
+  TS.TlsTemplateAddr := 0;
+  V := TS.EvaluateVariableInfo(Fake.Known);
+  Check('no template address: text', V.Value = NoCtx, V.Value);
+  Check('no template address: no address', V.Address = 0, 'got ' + IntToHex(V.Address, 16));
+  TS.TlsTemplateAddr := Tls;
+
+  { LocationExpr = 4 is unchanged: the fake's TLS base is 0, so the read
+    fails as it did before kind 6 existed, with or without a table }
+  Fake.Known := MakeFibreVar('Counter', 4, $10);
+  V := TS.EvaluateVariableInfo(Fake.Known);
+  TS.FibreTable := nil;
+  V4 := TS.EvaluateVariableInfo(Fake.Known);
+  Check('kind 4 unchanged with a table present',
+    (V.Address = 0) and (V.Value = '<error: failed to read memory>'), V.Value);
+  Check('kind 4 unchanged without a table', (V4.Address = 0) and (V4.Value = V.Value), V4.Value);
+
+  TS.Free();
+  T.Free();
+end;
+
 begin
   WriteLn('Fibre table reader tests');
   TestFewFibres();
@@ -305,6 +584,7 @@ begin
   TestMissingHeader();
   TestBadThreadTable();
   TestInvalidate();
+  TestFibreLocal();
   WriteLn();
   WriteLn(Passed, ' passed, ', Failed, ' failed');
   if Failed > 0 then
