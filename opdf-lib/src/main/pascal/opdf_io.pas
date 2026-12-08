@@ -59,6 +59,13 @@ type
     { Write symbol definitions }
     procedure WriteGlobalVar(const VarName: String; TypeID: TTypeID;
                            Address: UInt64);
+    { Global variable with a location expression (recGlobalVarEx).  LocationData
+      is written as 8 bytes whatever LocationExpr is. }
+    procedure WriteGlobalVarEx(const VarName: String; TypeID: TTypeID;
+                             LocationExpr: Byte; LocationData: UInt64);
+    { Table locator (recFibreTable).  Writes FIBRE_TABLE_LOCATOR_VERSION. }
+    procedure WriteFibreTable(FibreTableAddr, ThreadTableAddr,
+                            SwitchRoutineAddr, TlsTemplateAddr: UInt64);
     procedure WriteLocalVar(const VarName: String; TypeID: TTypeID;
                           ScopeID: UInt32; LocationExpr: Byte;
                           LocationData: Int32);
@@ -152,6 +159,10 @@ type
     { Read specific record types }
     function ReadPrimitive(out Def: TDefPrimitive; out Name: String): Boolean;
     function ReadGlobalVar(out Def: TDefGlobalVar; out Name: String): Boolean;
+    { recGlobalVarEx: Def holds LocationExpr and the 8-byte LocationData.  The
+      caller interprets LocationData by LocationExpr; an unknown kind is the
+      caller's to skip. }
+    function ReadGlobalVarEx(out Def: TDefGlobalVarEx; out Name: String): Boolean;
     function ReadLocalVar(out Def: TDefLocalVar; out LocationData: Int32; out CompanionData: Int32; out Name: String): Boolean;
     function ReadShortString(out Def: TDefShortString; out Name: String): Boolean;
     function ReadAnsiString(out Def: TDefAnsiString; out Name: String): Boolean;
@@ -181,6 +192,9 @@ type
     function ReadUnwindInfo(out Def: TDefUnwindInfo;
                             out Rules: TUnwindRuleArray): Boolean;
     function ReadRuntimeHelper(out Def: TDefRuntimeHelper): Boolean;
+    { recFibreTable.  Returns the record whatever its LocatorVersion; the
+      caller ignores a version it does not know. }
+    function ReadFibreTable(out Def: TDefFibreTable): Boolean;
 
     { Skip current record (for unsupported types) }
     procedure SkipRecord(const RecHeader: TOPDFRecordHeader);
@@ -466,6 +480,54 @@ begin
   FStream.Write(@RecHeader, SizeOf(RecHeader));
   FStream.Write(@Payload, SizeOf(Payload));
   WriteString(VarName);
+
+  Inc(FRecordCount);
+end;
+
+procedure TOPDFWriter.WriteGlobalVarEx(const VarName: String; TypeID: TTypeID;
+                                     LocationExpr: Byte; LocationData: UInt64);
+var
+  RecHeader: TOPDFRecordHeader;
+  Payload: TDefGlobalVarEx;
+begin
+  if not FHeaderWritten then
+    WriteHeader();
+
+  Payload.TypeID := TypeID;
+  Payload.LocationExpr := LocationExpr;
+  Payload.LocationData := LocationData;
+  Payload.NameLen := Length(VarName);
+
+  RecHeader.RecType := Ord(recGlobalVarEx);
+  RecHeader.RecSize := SizeOf(TDefGlobalVarEx) + Length(VarName);
+
+  FStream.Write(@RecHeader, SizeOf(RecHeader));
+  FStream.Write(@Payload, SizeOf(Payload));
+  WriteString(VarName);
+
+  Inc(FRecordCount);
+end;
+
+procedure TOPDFWriter.WriteFibreTable(FibreTableAddr, ThreadTableAddr,
+                                    SwitchRoutineAddr, TlsTemplateAddr: UInt64);
+var
+  RecHeader: TOPDFRecordHeader;
+  Payload: TDefFibreTable;
+begin
+  if not FHeaderWritten then
+    WriteHeader();
+
+  Payload.LocatorVersion := FIBRE_TABLE_LOCATOR_VERSION;
+  Payload.FibreTableAddr := FibreTableAddr;
+  Payload.ThreadTableAddr := ThreadTableAddr;
+  Payload.SwitchRoutineAddr := SwitchRoutineAddr;
+  Payload.TlsTemplateAddr := TlsTemplateAddr;
+
+  RecHeader.RecType := Ord(recFibreTable);
+  RecHeader.RecSize := SizeOf(TDefFibreTable);
+
+  FStream.Write(@RecHeader, SizeOf(RecHeader));
+  FStream.Write(@Payload, SizeOf(Payload));
 
   Inc(FRecordCount);
 end;
@@ -933,6 +995,25 @@ begin
   Result := False;
 
   if FStream.Position() + SizeOf(TDefGlobalVar) > FStream.Size() then
+    Exit;
+
+  FStream.Read(@Def, SizeOf(Def));
+
+  if FStream.Position() + Def.NameLen > FStream.Size() then
+    Exit;
+
+  SetLength(Name, Def.NameLen);
+  if Def.NameLen > 0 then
+    FStream.Read(Pointer(Name), Def.NameLen);
+
+  Result := True;
+end;
+
+function TOPDFReader.ReadGlobalVarEx(out Def: TDefGlobalVarEx; out Name: String): Boolean;
+begin
+  Result := False;
+
+  if FStream.Position() + SizeOf(TDefGlobalVarEx) > FStream.Size() then
     Exit;
 
   FStream.Read(@Def, SizeOf(Def));
@@ -1492,6 +1573,15 @@ function TOPDFReader.ReadRuntimeHelper(out Def: TDefRuntimeHelper): Boolean;
 begin
   Result := False;
   if FStream.Position() + SizeOf(TDefRuntimeHelper) > FStream.Size() then
+    Exit;
+  FStream.Read(@Def, SizeOf(Def));
+  Result := True;
+end;
+
+function TOPDFReader.ReadFibreTable(out Def: TDefFibreTable): Boolean;
+begin
+  Result := False;
+  if FStream.Position() + SizeOf(TDefFibreTable) > FStream.Size() then
     Exit;
   FStream.Read(@Def, SizeOf(Def));
   Result := True;
