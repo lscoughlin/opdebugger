@@ -1154,14 +1154,15 @@ When the debuggee has a fibre table, the DAP `threads` request lists its fibres.
 
 Thread ids:
 
-* A fibre's DAP `threadId` is its fibre table `Id`.  Ids are never 0 and are not reused, so an id is stable while the fibre exists.
-* The summary entry has id `0`.  It is not a fibre.
-* OS threads that run no fibre are not listed.  The fibre table port cannot enumerate the per-thread table yet.
-* The `stopped` event still reports `threadId` 1.  Mapping it to the fibre that hit the stop is not implemented.
+* A fibre's DAP `threadId` is its fibre table `Id`.  Ids are never 0 and are not reused, so an id is stable while the fibre exists.  The fibre ids are taken to be below 1073741824, the start of the OS-thread range.
+* An OS thread that runs no fibre (its per-thread table entry has `ActiveCtx` 0) has the id 1073741824 plus its position in the per-thread table.  The id holds while the program stays stopped; the next stop may renumber it.
+* The summary entry has id `0`.  It is not a thread.
+* Limitation until the stopped-event mapping lands: the `stopped` event still reports `threadId` 1, whatever fibre or thread hit the stop.
 
 `threads` response:
 
 * every fibre whose state is Running;
+* every OS thread that runs no fibre;
 * parked fibres (Ready, Sleeping, Blocked, Switched) in table order, up to the cap;
 * when parked fibres were left out, a last entry with id `0` whose name gives the count and names `pdrFibres`.
 

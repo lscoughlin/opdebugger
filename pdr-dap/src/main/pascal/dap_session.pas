@@ -17,20 +17,26 @@
   program stops; meanwhile the reader thread hands requests to
   HandleWhileRunning, which answers pause at once.
 
-  Threads.  Without a fibre table (or when the table lists no fibre) the
-  threads request answers one thread, id 1, name "main", as it always has.
-  With a fibre table, the threads request lists:
+  Threads.  Without a fibre table (or when the table lists no thread or
+  fibre) the threads request answers one thread, id 1, name "main", as it
+  always has.  With a fibre table, the threads request lists:
     * every running fibre (table state Running);
+    * every OS thread that runs no fibre (its per-thread table entry has
+      ActiveCtx 0);
     * parked fibres (Ready, Sleeping, Blocked, Switched) up to the cap,
       in table order.  The cap is the launch argument "threadCap" (default
       100, a negative value is 0);
     * when fibres were left out, a last entry with id 0 whose name says
-      how many.  Fibre ids are never 0, so the id is unambiguous.
-  A thread's DAP threadId is its fibre's table Id (a counter that is never
-  reused, so the id is stable while the fibre exists).  OS threads that
-  run no fibre are not listed: the fibre table port has no way to
-  enumerate the per-thread table yet.  The stopped event still reports
-  threadId 1.
+      how many.
+  Thread id ranges (reserved so that they never collide):
+    * 1 .. OsThreadIdBase - 1: a fibre's table Id (never 0, a counter that
+      is never reused, so the id is stable while the fibre exists);
+    * 0: the summary entry, not a thread;
+    * OsThreadIdBase + n: an OS thread that runs no fibre, where n is its
+      position in the per-thread table.  The id holds while the program
+      stays stopped; the next stop may renumber it.
+  The stopped event still reports threadId 1 (mapping it to the stopping
+  fibre is not implemented yet).
 
   Custom request pdrFibres (fibre table only; "no fibre table" otherwise).
   Arguments, all optional:
@@ -113,6 +119,8 @@ const
   DefaultThreadCap = 100;
   MaxFibrePage = 1000;
   SummaryThreadId = 0;
+  { First id of the OS-thread range (see the unit comment) }
+  OsThreadIdBase = 1073741824;
 
 function Args(R: TJSONObject): TJSONObject;
 var
@@ -224,6 +232,7 @@ var
   I, N, Shown: Int;
   E: TFibreEntry;
   B: TJSONObject;
+  OsThread, Ctx: UInt64;
 begin
   Result := TJSONArray.Create();
   AOmitted := 0;
@@ -232,6 +241,14 @@ begin
   for I := 0 to N - 1 do
     if ATable.GetFibre(I, E) and InUse(E) and (E.State = FIBRE_STATE_RUNNING) then
       Result.Add(FibreThreadObj(ATable, E));
+  for I := 0 to ATable.ThreadCount() - 1 do
+    if ATable.ThreadEntry(I, OsThread, Ctx) and (Ctx = 0) then
+    begin
+      B := TJSONObject.Create();
+      B.Add('id', OsThreadIdBase + I);
+      B.Add('name', 'OS thread ' + IntToStr(Int(OsThread)));
+      Result.Add(B);
+    end;
   for I := 0 to N - 1 do
     if ATable.GetFibre(I, E) and IsParked(E) then
     begin

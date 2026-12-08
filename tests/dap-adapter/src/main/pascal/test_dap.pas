@@ -611,8 +611,9 @@ begin
   Result := TJSONArray(M.Objects['body'].Find('threads'));
 end;
 
-{ Threads with a fibre table: 2 running, 5001 parked (5000 Ready, one Blocked)
-  and one Done fibre that is never listed as a thread. }
+{ Threads with a fibre table: 2 running fibres, 5001 parked (5000 Ready, one
+  Blocked), one Done fibre that is never listed as a thread, and three OS
+  threads: one runs fibre 5001, two run no fibre. }
 procedure TestFibreThreads;
 var
   B: TFakeBackend;
@@ -631,30 +632,37 @@ begin
   Fake.AddFibre(UInt64(5002), UInt32(FIBRE_STATE_RUNNING), 0, '');
   Fake.AddFibre(UInt64(5003), UInt32(FIBRE_STATE_BLOCKED), 0, '');
   Fake.AddFibre(UInt64(5004), UInt32(FIBRE_STATE_DONE), 0, '');
+  Fake.AddThread(UInt64(100), Fake.ContextOf(5000), 0, UInt32(0));
+  Fake.AddThread(UInt64(200), UInt64(0), UInt64(0), UInt32(0));
+  Fake.AddThread(UInt64(300), UInt64(0), UInt64(0), UInt32(0));
   Rd := TFibreTableReader.Create();
   Rd.Attach(Fake.Memory, Fake.Locator());
 
-  { Default cap 100: 2 running, 100 parked, one summary entry }
+  { Default cap 100: 2 running, 2 OS threads without a fibre, 100 parked,
+    one summary entry }
   NewSession(B, C, S);
   B.Table := Rd;
   Launch(S, '');
   S.Handle(Req('threads', ''));
   L := ThreadsArray(C);
-  CheckEquals('103', IntToStr(L.Count), 'threads: running, 100 parked, summary');
+  CheckEquals('105', IntToStr(L.Count), 'threads: running, OS threads, 100 parked, summary');
+  CheckEquals('1073741825', IntToStr(TJSONObject(L.Items[2]).Integers['id']), 'threads: OS thread id in its range');
+  CheckEquals('1073741826', IntToStr(TJSONObject(L.Items[3]).Integers['id']), 'threads: second OS thread');
+  CheckEquals('OS thread 200', TJSONObject(L.Items[2]).Strings['name'], 'threads: OS thread name');
   CheckEquals('5001', IntToStr(TJSONObject(L.Items[0]).Integers['id']), 'threads: first running fibre id');
   CheckEquals('worker', TJSONObject(L.Items[0]).Strings['name'], 'threads: named fibre');
   CheckEquals('fibre 5002', TJSONObject(L.Items[1]).Strings['name'], 'threads: unnamed fibre');
-  CheckEquals('1', IntToStr(TJSONObject(L.Items[2]).Integers['id']), 'threads: parked in table order');
-  CheckEquals('0', IntToStr(TJSONObject(L.Items[102]).Integers['id']), 'threads: summary id is 0');
+  CheckEquals('1', IntToStr(TJSONObject(L.Items[4]).Integers['id']), 'threads: parked in table order');
+  CheckEquals('0', IntToStr(TJSONObject(L.Items[104]).Integers['id']), 'threads: summary id is 0');
   CheckEquals('4901 more parked fibres not listed; request pdrFibres to list them',
-    TJSONObject(L.Items[102]).Strings['name'], 'threads: summary text');
+    TJSONObject(L.Items[104]).Strings['name'], 'threads: summary text');
 
   { threadCap argument }
   NewSession(B, C, S);
   B.Table := Rd;
   Launch(S, ', "threadCap": 10');
   S.Handle(Req('threads', ''));
-  CheckEquals('13', IntToStr(ThreadsArray(C).Count), 'threads: threadCap 10');
+  CheckEquals('15', IntToStr(ThreadsArray(C).Count), 'threads: threadCap 10');
 
   { pdrFibres: state filter, offset and limit }
   S.Handle(Req('pdrFibres', '{"state": "blocked"}'));
