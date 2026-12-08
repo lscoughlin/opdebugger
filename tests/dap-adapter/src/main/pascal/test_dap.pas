@@ -516,6 +516,78 @@ begin
   Check(C.Find('event', 'exited') <> nil, 'then exits');
 end;
 
+{ Index in C of the last event named AName; -1 when there is none. }
+function LastEventIndex(C: TCapture; const AName: String): Int;
+var
+  I: Int;
+  M: TJSONObject;
+begin
+  Result := -1;
+  for I := C.Messages.Count - 1 downto 0 do
+  begin
+    M := C.Message(I);
+    if (StrMember(M, 'type') = 'event') and (StrMember(M, 'event') = AName) then
+    begin
+      M.Free();
+      Exit(I);
+    end;
+    M.Free();
+  end;
+end;
+
+{ A step whose fibre was cancelled before the step completed: the engine's
+  message goes out as a console output event, before the stopped event of
+  that step, and the stopped event's text is the message. }
+procedure TestStepMessage;
+var
+  B: TFakeBackend;
+  C: TCapture;
+  S: TDapSession;
+  M: TJSONObject;
+  Msg: String;
+begin
+  NewSession(B, C, S);
+  Msg := 'fibre 7 exited or was cancelled before the step completed; stopped in another fibre';
+  SetLength(B.Stops, 2);
+  B.Stops[0] := StopInfo(srBreakpoint);
+  B.Stops[1] := StopInfo(srStep);
+  B.Stops[1].StepMessage := Msg;
+  Launch(S, '');
+  S.Handle(Req('configurationDone', ''));
+  S.Handle(Req('next', '{"threadId": 1}'));
+  Check(LastEventIndex(C, 'output') >= 0, 'step message: output event sent');
+  Check(LastEventIndex(C, 'output') < LastEventIndex(C, 'stopped'),
+    'step message: output before the stopped event');
+  M := C.Find('event', 'output');
+  CheckEquals('console', M.Objects['body'].Strings['category'], 'step message: console category');
+  CheckEquals(Msg + #10, M.Objects['body'].Strings['output'], 'step message: output text');
+  M := C.Find('event', 'stopped');
+  CheckEquals('step', M.Objects['body'].Strings['reason'], 'step message: stopped after the step');
+  CheckEquals(Msg, M.Objects['body'].Strings['text'], 'step message: stopped text');
+end;
+
+{ A step with no message sends no output event and no stopped text. }
+procedure TestStepWithoutMessage;
+var
+  B: TFakeBackend;
+  C: TCapture;
+  S: TDapSession;
+  M: TJSONObject;
+begin
+  NewSession(B, C, S);
+  SetLength(B.Stops, 2);
+  B.Stops[0] := StopInfo(srBreakpoint);
+  B.Stops[1] := StopInfo(srStep);
+  Launch(S, '');
+  S.Handle(Req('configurationDone', ''));
+  S.Handle(Req('next', '{"threadId": 1}'));
+  Check(C.Find('event', 'output') = nil, 'no step message: no output event');
+  Check(LastEventIndex(C, 'output') < 0, 'no step message: no output event sent');
+  M := C.Find('event', 'stopped');
+  CheckEquals('step', M.Objects['body'].Strings['reason'], 'no step message: stopped after the step');
+  Check(M.Objects['body'].Find('text') = nil, 'no step message: no stopped text');
+end;
+
 procedure TestStackScopesVariablesEvaluate;
 var
   B: TFakeBackend;
@@ -874,6 +946,8 @@ begin
   TestLaunchFailure();
   TestBreakpointsReplacedPerFile();
   TestStopsAndSteps();
+  TestStepMessage();
+  TestStepWithoutMessage();
   TestStackScopesVariablesEvaluate();
   TestDisconnectAndUnknown();
   TestSequenceNumbers();
