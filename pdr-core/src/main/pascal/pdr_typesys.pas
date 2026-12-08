@@ -175,12 +175,6 @@ type
     function GetEffectiveRBP: UInt64;
     function GetEffectiveRIP: UInt64;
 
-    { Address of a fibre-local variable (LocationExpr = 6): the slot block base
-      of the selected context plus (LocationData - TlsTemplateAddr).  False,
-      with Address 0, when there is no table, no template address, or no
-      context to take the base from. }
-    function FibreLocalAddress(LocationData: Int64; out Address: UInt64): Boolean;
-
     { Resolve dot-notation field access (e.g. MyShape.FName) }
     function ResolveFieldAccess(const BaseName, FieldPath: String): TVariableValue;
 
@@ -221,6 +215,13 @@ type
       segment of the path cannot be resolved. }
     function ResolveFieldAddress(const BaseName, FieldPath: String;
       out FieldInfo: TVariableInfo; out ErrorMsg: String): Boolean;
+
+    { Address of a fibre-local variable (LocationExpr = 6): the slot block base
+      of the selected context plus (LocationData - TlsTemplateAddr).  False,
+      with Address 0, when there is no table, no template address, or no
+      context to take the base from.  The engine calls this too, so both
+      resolve kind 6 variables by the same rule. }
+    function FibreLocalAddress(LocationData: Int64; out Address: UInt64): Boolean;
 
     property OverrideRBP: UInt64 read FOverrideRBP write FOverrideRBP;
     property OverrideRIP: UInt64 read FOverrideRIP write FOverrideRIP;
