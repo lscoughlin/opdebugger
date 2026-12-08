@@ -118,6 +118,7 @@ end;
 // Total: 32 bytes
 ----
 
+[[format-version]]
 ==== Format Version
 
 `Version` identifies the record layout. A producer bumps it with every change that a reader of the previous layout would misread, such as a field changing width. A reader accepts its own version only. For any other version it reports both version numbers and refuses to load the data, because reading records with the wrong field widths shows wrong values, wrong breakpoint addresses or nothing at all. Additions that a reader can detect for itself (a header flag, a new record type it can skip) do not change the version.
@@ -770,6 +771,8 @@ end;
 
 A global variable whose location is a location expression rather than a plain address. It carries any location expression, not only kind 6; the only producer use today is a fibre-local `threadvar` (`LocationExpr = 6`). A producer writes this record for a fibre-local `threadvar` and does *not* write a `recGlobalVar` for it. A native-TLS `threadvar` keeps its existing record.
 
+Status: implemented. The Blaise emitter writes it under `--debug-opdf`; pdr reads it and resolves kind 6 through the table locator (<<location-expressions>>). Other location kinds are not written with this record by any producer.
+
 [source,pascal]
 ----
 TDefGlobalVarEx = packed record
@@ -788,7 +791,9 @@ The record is emitted per unit, in the same group as the unit's other symbol rec
 
 === Table Locator (recFibreTable = 27)
 
-Carries the linker-resolved addresses pdr needs to read fibre information from the debuggee: the fibre table, the per-thread table, the context-switch routine and the start of the TLS template. The producer emits at most one record per binary (the program object), like `recRuntimeHelper`. It writes none when the program has no application `threadvar` and links no fibre runtime; the reader then shows no fibre information.
+Carries the linker-resolved addresses pdr needs to read fibre information from the debuggee: the fibre table, the per-thread table, the context-switch routine and the start of the TLS template. The producer emits at most one record per binary, from the program object only, like `recRuntimeHelper`. It writes the record only when the fibre table unit (`runtime.fibretable`) is linked into the program. That unit is linked by programs that use fibres, not by a `threadvar` alone: a fibre-local `threadvar` in a program that links no fibre table has `recGlobalVarEx` kind 6 records and no locator. pdr then has no table to read, selects no fibre, and reports the fibre-local variable as unavailable. Without a locator, pdr shows no fibre information.
+
+Status: implemented. The Blaise emitter writes the record under the rule above, and pdr reads the first record whose `LocatorVersion` it knows.
 
 [source,pascal]
 ----
@@ -802,7 +807,9 @@ end;
 // Total: 33 bytes
 ----
 
-Every address is subject to the same ASLR/PIE slide as every other OPDF address: the runtime address is `Address + Slide`. `TlsTemplateAddr` is the one exception in how it is used: it is only ever subtracted from another link-time address (the formula for kind 6), so no slide applies to it there.
+Every address in the locator, `TlsTemplateAddr` included, is subject to the same ASLR/PIE slide as every other OPDF address: the runtime address is `Address + Slide`. The kind 6 formula uses only the difference `LocationData - TlsTemplateAddr`, so the slide cancels out of it. The pdr reader applies the slide to every non-zero address in the locator and to the kind 6 `LocationData` of each fibre-local variable, so the two stay consistent.
+
+The payload after `LocatorVersion` is exactly the four addresses above, in that order. `LocatorVersion` is 1 in this version of the specification; a reader that knows only version 1 reads the four addresses and ignores a record of any other version. The record is additive: it does not change the format version (see <<format-version>>).
 
 The locator is a separate record type, not a new `recRuntimeHelper` kind. pdr stores runtime helpers in an array indexed by `TRuntimeHelperKind` (`FRuntimeHelperAddr` in `pdr_opdf_adapter.pas`), filled with `TRuntimeHelperKind(DefRuntimeHelper.Kind)` after a check that `Kind <= Ord(High(TRuntimeHelperKind))`. Whether that array access is range-checked was not established (verify first); the decision does not depend on it, because a new record type is skipped by an unchanged reader and a new helper kind could still be mishandled by one. Do not add kinds to `TRuntimeHelperKind` for this purpose.
 
@@ -1110,16 +1117,18 @@ effective_address = parent_RBP + SignExtend(LocationData)
 NOTE: The current implementation uses a saved-RBP-chain traversal as an approximation of the static link. This is accurate for one level of nesting. Deeper nesting levels are reserved for future implementation.
 
 .TLS-relative addressing (`LocationExpr = 4`)
-Used for thread-local variables declared with the `threadvar` keyword. The TLS base address is obtained from the operating system's thread-local storage mechanism:
+A thread-local variable read from the OS thread-local base. The Blaise emitter does not write this kind: a `threadvar` is fibre-local by default and is written as kind 6 (below), and a `[NativeTLS]` `threadvar` keeps its `recGlobalVar` record. pdr evaluates the kind, and its adapters obtain the base as follows:
 
 ----
 tls_base          = OS-specific TLS base (e.g. fs_base on Linux x86_64)
 effective_address = tls_base + SignExtend(LocationData)
 ----
 
-NOTE: The TLS base retrieval is platform-specific. On Linux x86_64, it is read via `PTRACE_PEEKUSER` at the `fs_base` offset. Other platforms require platform-specific implementations.
+NOTE: The TLS base retrieval is platform-specific. On Linux x86_64, it is read via `PTRACE_PEEKUSER` at the `fs_base` offset. The macOS and Windows adapters return 0 (not implemented).
 
 .Fibre-local addressing (`LocationExpr = 6`)
+Status: implemented. The Blaise emitter writes it for each fibre-local `threadvar`, and pdr resolves it only when the program links the fibre table, which the Table Locator (recFibreTable = 27) section describes.
+
 Used for a `threadvar` whose storage is per fibre, not per OS thread. `LocationData` (8 bytes, in `recGlobalVarEx`) is the absolute link-time address of the variable's storage in the program's TLS template (the linker's `.tdata` plus `.tbss` region). `TlsTemplateAddr` is the link-time address of the first byte of that region, carried by `recFibreTable`. The debugger finds the slot block of the fibre it is inspecting (from the fibre table; see the Blaise runtime ABI document) and computes:
 
 ----
@@ -1136,13 +1145,15 @@ effective_address = SlotBlock(fibre) + ( LocationData - TlsTemplateAddr )
 |`V@tpoff + FTlsSize`, where `V@tpoff` (zero or negative) is `S - FTlsAddr + Addend - FTlsSize` and `FTlsSize` is the TLS region size rounded up to its alignment. The generated code adds `V@tpoff` to the slot pointer, which is `SlotBlock + SlotSize` (the aligned end of the block); pdr starts from `SlotBlock`, so it uses the non-negative difference.
 
 |PE x86-64 (Windows)
-|`V@tpoff`, which is `S - FTlsRva + Addend`, zero or positive. The slot pointer equals `SlotBlock`.
+|`V@tpoff`, which is `S - FTlsRva + Addend`, zero or positive. The slot pointer equals `SlotBlock`. Not verified on Windows: the kind 6 path has not been run on a Windows image.
 
 |Mach-O arm64 (macOS)
-|The offset field of the variable's TLV descriptor, which the linker fills with the variable's offset inside the contiguous `__thread_data` then `__thread_bss` region. The slot pointer equals `SlotBlock`. The emitter references the variable's storage label, not the descriptor.
+|The variable's storage label `_ts_<sym>`, in `__thread_data` or `__thread_bss`, is the variable's link-time address, and `LocationData` is that address; the variable's TLV descriptor is not used, because dyld repacks the descriptors when it loads the image. The generated code's slot pointer is `SlotBlock` minus the template start, so pdr's `SlotBlock` start and the difference `_ts_<sym>` minus the template start give the same slot.
 |===
 
-Both `LocationData` and `TlsTemplateAddr` are link-time addresses and move together under ASLR, so their difference needs no slide. These per-format rules restate the Blaise runtime ABI document, which is authoritative; several of its linker details are marked there as verify first, and a statement here is true only to the extent the implementing card confirmed it.
+Both `LocationData` and `TlsTemplateAddr` are link-time addresses and move together under ASLR, so their difference needs no slide. These per-format rules restate the Blaise runtime ABI document, which is authoritative; several of its linker details are marked there as verify first, and a statement here is true only to the extent the implementing card confirmed it. In particular the PE column is not verified on Windows, and the Mach-O column was checked on macOS arm64 only.
+
+On x86-64 ELF and PE, `LocationData` is the variable's own symbol address (in `.tdata` or `.tbss`). On arm64 Mach-O it is the `_ts_<sym>` storage label address. The template start, `TlsTemplateAddr`, is a linker-defined symbol `__tls_template_start` (`___tls_template_start` on Mach-O) at the first byte of the TLS region; it is `0` when the program has no `threadvar`.
 
 If the debugger has no slot block for the selected context (for example a thread that is not running a fibre and has no attached root context), it reports the variable as unavailable rather than reading the template.
 
@@ -1235,8 +1246,8 @@ widens `LocationData`, `CompanionData` and `ValueLen` to 4 bytes.
 |0.6.0
 |2026-12-08
 |Specified `recGlobalVarEx` (26), `recFibreTable` (27) and location
-expression 6 (fibre-local slot). The format version stays at 2. Specification
-only: no producer or reader implements these records yet.
+expression 6 (fibre-local slot). The format version stays at 2. The Blaise
+emitter and pdr implement them; see progress.adoc.
 |===
 
 == Appendices
