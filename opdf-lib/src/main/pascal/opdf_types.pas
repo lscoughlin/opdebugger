@@ -25,6 +25,16 @@ const
       2  those fields are 4 bytes }
   OPDF_VERSION = 2;
 
+  { Location expression kind 6 (fibre-local slot).  Appears only in a
+    recGlobalVarEx record: LocationData is the link-time address of the
+    variable's storage in the TLS template.  Kinds 0 to 5 have no constant
+    here; their readers use the literal values. }
+  LOC_FIBRE_LOCAL = 6;
+
+  { Layout version of the TDefFibreTable (recFibreTable) record.  A reader
+    that finds another value ignores the record. }
+  FIBRE_TABLE_LOCATOR_VERSION = 1;
+
   { Header flags }
   OPDF_FLAG_HAS_DIRECTORY = 1;
 
@@ -103,7 +113,9 @@ type
     recClassConst    = 22, // Class constant — owner class TypeID + embedded value
     recUtf8Str       = 23, // UTF-8 string — data-pointer layout, no code-page or element-size fields
     recUnwindInfo    = 24, // Per-function unwind rules for stack walking without frame pointers
-    recRuntimeHelper = 25  // RTL entry point the debugger may inject (e.g. string release)
+    recRuntimeHelper = 25, // RTL entry point the debugger may inject (e.g. string release)
+    recGlobalVarEx   = 26, // Global variable with a location expression (8-byte LocationData)
+    recFibreTable    = 27  // Table locator: addresses of the fibre tables, switch routine, TLS template
   );
 
   { Runtime-helper kind — identifies which RTL entry point a recRuntimeHelper
@@ -163,6 +175,18 @@ type
   TDefGlobalVar = packed record
     TypeID: TTypeID;        // 4 bytes
     Address: UInt64;         // 8 bytes (absolute memory address)
+    NameLen: TNameLen;      // 2 bytes
+    // Followed by Name (NameLen bytes)
+  end;
+
+  { Global Variable with a Location Expression (recGlobalVarEx = 26)
+    LocationData is 8 bytes for every LocationExpr.  For LocationExpr = 0 it is
+    the absolute address; for LocationExpr = LOC_FIBRE_LOCAL it is the link-time
+    address of the variable in the TLS template.  Followed by NameLen bytes of name. }
+  TDefGlobalVarEx = packed record
+    TypeID: TTypeID;        // 4 bytes
+    LocationExpr: Byte;     // 1 byte (location expression kind)
+    LocationData: UInt64;   // 8 bytes (meaning per kind)
     NameLen: TNameLen;      // 2 bytes
     // Followed by Name (NameLen bytes)
   end;
@@ -487,6 +511,22 @@ type
     Address: UInt64; // 8 bytes — link-time entry-point address
   end;
 
+  { Table Locator (recFibreTable = 27)
+    The link-time addresses pdr needs to read fibre information: the fibre table
+    header, the per-thread table header, the context-switch routine and the first
+    byte of the TLS template.  The layout of the tables themselves is in
+    the runtime ABI document, not here.  TlsTemplateAddr and a kind-6 LocationData
+    are both link-time addresses, and a reader treats them identically with respect
+    to the load slide: only their difference (LocationData - TlsTemplateAddr) is
+    meaningful.  Zero means absent.  At most one record per binary. }
+  TDefFibreTable = packed record
+    LocatorVersion: Byte;      // 1 byte — FIBRE_TABLE_LOCATOR_VERSION
+    FibreTableAddr: UInt64;    // 8 bytes — fibre table header
+    ThreadTableAddr: UInt64;   // 8 bytes — per-thread table header
+    SwitchRoutineAddr: UInt64; // 8 bytes — context-switch routine
+    TlsTemplateAddr: UInt64;   // 8 bytes — first byte of the TLS template (link-time; see above)
+  end;
+
   TEnumMemberArray = array of TEnumMember;
   TInterfaceMethodDescriptorArray = array of TInterfaceMethodDescriptor;
 
@@ -551,6 +591,8 @@ begin
     recClassConst:    Result := 'ClassConst';
     recUnwindInfo:    Result := 'UnwindInfo';
     recRuntimeHelper: Result := 'RuntimeHelper';
+    recGlobalVarEx:   Result := 'GlobalVarEx';
+    recFibreTable:    Result := 'FibreTable';
     else              Result := 'Unknown';
   end;
 end;

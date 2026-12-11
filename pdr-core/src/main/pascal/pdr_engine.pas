@@ -6,6 +6,41 @@
   SPDX-License-Identifier: BSD-3-Clause
 
   This unit implements the core debugger engine that coordinates all components.
+
+  Fibres.  When the program carries a table locator, Run and Attach build a
+  TFibreTableReader (pdr_fibres) over the process controller and hand it,
+  with the locator's TLS template address and the stop thread's OS thread
+  id (IProcessController.GetStopThreadId), to the type system, so kind 6
+  (fibre-local) variables resolve.  The engine invalidates the reader on
+  every resume and single step.  The call stack walk (GetStackFramesFrom)
+  takes its start registers as a parameter; SelectFibre points
+  GetStackFrames, the frame list and variable evaluation at a fibre: a
+  parked fibre from the saved SP, PC and FP of its table entry (never from
+  inside the switch routine), a running fibre from the stop thread's own
+  registers.  A fibre's walk stops at its entry trampoline (FiberTrampoline),
+  at a zero return address and at the bounds of its stack.  A selection ends
+  at the next resume or step.  Not thread-safe: one debugger thread.
+
+  Stepping over a parking call.  StepLine (next), StepOut and the
+  step-over-a-call of StepInto (RunToReturn) run the process on to
+  temporary breakpoints.  With a fibre table they follow the fibre the step
+  started in (RunningFibreId), not the OS thread: a fibre that parks inside
+  the call resumes on any OS thread, and the breakpoints fire for every
+  fibre that runs the same code.  ResumeForFibreStep resumes all threads,
+  skips silently a stop at one of the step's own breakpoints while another
+  fibre runs on the stop thread (the breakpoints stay armed), and ends the
+  step with a message (FibreStepMessage) when the fibre is done, failed,
+  cancelled or gone from the table.  A step in a program without a table
+  behaves as before.  The single-step path is StepProcess (used by
+  StepInto); it is per OS thread and is not used across a park.
+
+  Watchpoints in fibre-local slots (E8).  SetWatch arms through
+  ArmWatchOnThread, the only engine code that arms a hardware watchpoint (the
+  adapter decides which OS threads carry the debug registers).  When the
+  watched bytes lie in the slot block of a live fibre in the table
+  (WatchInFibreSlotBlock), SetWatch prints a warning once for that watchpoint
+  (WatchWarning): the watch covers only the OS threads it was armed on and
+  does not follow the fibre when it migrates.  Nothing changes without a table.
 }
 unit pdr_engine;
 
@@ -13,7 +48,7 @@ interface
 
 uses
   Classes, SysUtils, Math, Generics.Collections, Streams, opdf_streams,
-  pdr_ports, pdr_typesys,
+  pdr_ports, pdr_typesys, pdr_fibres,
   pdr_expr, pdr_expr_eval,
   opdf_types, elf_reader;
 
@@ -48,7 +83,14 @@ type
 
   { Debugger Engine - implements ICommandHandler }
   { How a run to a call's return ended. }
-  TRunToReturnResult = (rrArrived, rrStoppedElsewhere, rrTerminated, rrFailed);
+  TRunToReturnResult = (rrArrived, rrStoppedElsewhere, rrTerminated, rrFailed,
+    rrFibreEnded);
+
+  { How ResumeForFibreStep ended: at a stop the step must report (swStopped),
+    because the fibre the step follows is gone (swFibreEnded), because the
+    process exited (swTerminated), or because it could not be resumed
+    (swFailed). }
+  TStepWait = (swStopped, swFibreEnded, swTerminated, swFailed);
 
   TDebuggerEngine = class(TObject, ICommandHandler)
   private
@@ -67,12 +109,29 @@ type
     FRaiseIsBlaise: Boolean;          // FRaiseBreakpointAddr is Blaise's _Raise (rhkRaise)
     FRunErrorBreakpointAddr: UInt64;  // Address of Blaise's _RuntimeError (0 = not set)
     FCatchExceptions: Boolean;        // Break on raise (default: True)
+    FBreakOnFiberCancel: Boolean;     // Also break on EFiberCancelled raises (default: False)
     FLastException: TExceptionInfo;  // Cleared on each Run/Continue/Step; set in HandleExceptionBreakpoint
     FSourceCache: TDictionary<String, TStringList>;  // file path -> its lines
     FSelectedFrameIndex: Int;
     FFrameRBPs: array of UInt64;
     FFrameRIPs: array of UInt64;
     FFrameCacheValid: Boolean;
+    { Fibre support.  FFibreReader is nil for a program without a table
+      locator.  FSelFibreId is the selected fibre (0: none, the stopped
+      thread's own stack and context).  A parked fibre carries the registers
+      its table entry gave (FSelPC, FSelSP, FSelFP); a running fibre uses
+      the stopped thread's registers.  FSelLo/FSelHi are its stack bounds. }
+    FFibreReader: TFibreTableReader;
+    FFibreStepMessage: String;
+    FWatchWarning: String;            // Set by SetWatch (E8); '' when none
+    FStopThread: UInt64;
+    FSelFibreId: UInt64;
+    FSelParked: Boolean;
+    FSelPC: UInt64;
+    FSelSP: UInt64;
+    FSelFP: UInt64;
+    FSelLo: UInt64;
+    FSelHi: UInt64;
 
     { Helper methods for breakpoint management }
     function ParseLocation(const Location: String; out Address: UInt64): Boolean;
@@ -82,6 +141,9 @@ type
     { Blaise's _Raise(Obj): the class from its typeinfo, the message when
       the class descends from Exception. }
     procedure HandleBlaiseRaise;
+    { True when the object at the Blaise _Raise is an EFiberCancelled or a
+      descendant: the class names on its typeinfo parent chain are compared. }
+    function RaisedIsFiberCancel: Boolean;
     { Blaise's _RuntimeError(ACode, AMsg): the code and the message. }
     procedure HandleRuntimeErrorBreakpoint;
     { True when AAddr is the entry of a hook pdr stops at before its
@@ -107,16 +169,60 @@ type
     procedure BuildFrameCache;
     function MakeStackFrame(AIndex: Int; AAddress: UInt64): TStackFrame;
     procedure ResetSelectedFrame;
+    { Resume or single-step the debuggee: every cached fibre table read is
+      dropped before and after (the program changed it), and the stop
+      thread's OS thread id is read again once it has stopped.  All engine
+      code resumes through these two. }
+    function ResumeProcess: Boolean;
+    function StepProcess: Boolean;
+    procedure RefreshStopThread;
+    { True when the function containing AAddr is the fibre entry
+      trampoline (FiberTrampoline in the runtime), where a fibre's stack
+      ends. }
+    function IsFibreTrampoline(AAddr: UInt64): Boolean;
+    { The stack pointer a parked fibre has once the switch routine has
+      returned into its caller: the saved SP plus the switch frame. }
+    function ResumedStackPointer(ASavedSP: UInt64): UInt64;
+    { The walk behind GetStackFrames and GetStackFramesFrom.  AStartFP is
+      the frame pointer to start from.  ABounded: stop at the fibre
+      entry trampoline and when a frame would leave ALo..AHi (the fibre's
+      stack).  AHooks: the start is a stop in the running thread, so a
+      stop at the entry of a runtime hook is recognised. }
+    function WalkFrames(const AStart: TRegisters; AStartFP: UInt64; ALimit: Int;
+      ABounded: Boolean; ALo, AHi: UInt64; AHooks: Boolean): TStackFrameArray;
+    function FormatFrames(const Frames: TStackFrameArray): TStringArray;
     { The step just taken (ABefore -> AAfter) called into new code: its
       return address and the stack pointer once it has returned. }
     function IsCallInto(const ABefore, AAfter: TRegisters;
       out AReturnAddr, AReturnSP: UInt64): Boolean;
+    { Stepping over a call that parks the fibre (E9).  A step that runs the
+      process on to its own temporary breakpoints (StepLine, StepOut,
+      RunToReturn) follows the FIBRE it started in, not the OS thread: the
+      fibre may park inside the call and resume on another OS thread.
+      RunningFibreId is the fibre running on the stop thread (0: the program
+      has no fibre table, or the thread is not in it; the step then behaves
+      exactly as it does without fibres).  ResumeForFibreStep resumes until a
+      stop the step must report: a stop at one of AOwned (the step's own
+      breakpoints, none of them a user breakpoint) while another fibre runs
+      on the stop thread is skipped silently and the breakpoints stay armed.
+      The per-thread single-step path (StepProcess, as used by StepInto) is
+      untouched and is not used across a park. }
+    function RunningFibreId: UInt64;
+    function FibreRunsOnStopThread(AId: UInt64): Boolean;
+    function FibreEnded(AId: UInt64): Boolean;
+    function ResumeForFibreStep(AFibre: UInt64;
+      const AOwned: array of UInt64): TStepWait;
+    procedure ReportFibreEnded(AFibre: UInt64);
     { Run until the call returns to AReturnAddr with the stack at AReturnSP. }
     function RunToReturn(AReturnAddr, AReturnSP: UInt64): TRunToReturnResult;
     { Print where a step stopped. }
     procedure ReportStepStop;
     procedure ApplyFrameOverrides;
     function EvaluateConditionExpr(const Expr: String): Boolean;
+    { The only engine call that arms a hardware watchpoint (E8).  A later
+      re-arm at each fibre switch calls this function as well.  Returns the
+      slot, or -1 when the adapter cannot arm it. }
+    function ArmWatchOnThread(Addr: UInt64; Size: Byte; WatchType: TWatchpointType): Int;
   public
     constructor Create(AProcessController: IProcessController;
                       ADebugInfoReader: IDebugInfoReader;
@@ -179,8 +285,48 @@ type
                                 LowIndex, HighIndex: Int64): TVariableValueArray;
     function SetVariable(const VarName, Value: String): Boolean;
     function GetCallStack(Limit: Int = 0): TStringArray;
-    { The call stack as records (GetCallStack formats these). }
+    { GetCallStack for the stack that AStart describes (its PC, SP and frame
+      pointer) instead of the stopped thread's registers; no fibre bounds or
+      trampoline check apply. }
+    function GetCallStackFrom(const AStart: TRegisters; Limit: Int = 0): TStringArray;
+    { The call stack as records (GetCallStack formats these).  The stack of
+      the selected fibre when SelectFibre chose one, otherwise the stopped
+      thread's. }
     function GetStackFrames(Limit: Int = 0): TStackFrameArray;
+    function GetStackFramesFrom(const AStart: TRegisters; Limit: Int = 0): TStackFrameArray;
+
+    { Fibres.  The fibre table the engine reads (nil when the program has no
+      locator), and the OS thread id of the stop (0: the adapter cannot
+      tell). }
+    function FibreTable: IFibreTable;
+    function StopThreadId: UInt64;
+    { Read the table locator and build the fibre table reader.  Run and Attach
+      call it once the load slide is known; a host that supplies its own
+      debug-info reader and controller may call it again. }
+    procedure AttachFibreTable;
+    { Select the fibre with this table Id (ids are never reused); 0 selects
+      none, which returns to the stopped thread.  A parked fibre takes its
+      registers from its table entry; a running fibre must run on the stop
+      thread (the ports expose only that thread's registers), or the call
+      fails.  False, with nothing changed, for an unknown fibre, a fibre
+      whose saved registers are not valid, or a running fibre on another
+      thread.  The selection ends at the next resume.  Frame 0 of the
+      selected stack becomes the selected frame. }
+    function SelectFibre(Id: UInt64): Boolean;
+    property SelectedFibreId: UInt64 read FSelFibreId;
+    { Set by a step that ended because the fibre it followed exited or was
+      cancelled before the step completed ('' otherwise; cleared at the
+      start of every step).  The message is also printed. }
+    property FibreStepMessage: String read FFibreStepMessage;
+    { Hardware watchpoints in fibre-local slots (E8).  True when the bytes
+      [Addr, Addr+Size) overlap the slot block of a live fibre in the table
+      (any fibre, not only the selected one); Entry is that fibre.  False,
+      with no read, when there is no table or it is not ok. }
+    function WatchInFibreSlotBlock(Addr: UInt64; Size: Byte;
+      out Entry: TFibreEntry): Boolean;
+    { The warning SetWatch printed for the last watchpoint it set ('' when
+      that watchpoint is not in a fibre's slot block). }
+    property WatchWarning: String read FWatchWarning;
     { The source position the process is stopped at; False when it is not
       paused or the address has no line information. }
     function GetCurrentLocation(out FileName: String; out LineNumber: Int): Boolean;
@@ -204,6 +350,10 @@ type
     property BinaryPath: String read FBinaryPath;
     property AttachedPID: Int read FAttachedPID;
     property CatchExceptions: Boolean read FCatchExceptions write FCatchExceptions;
+    { When False (the default), a raise of EFiberCancelled or a descendant does
+      not stop even while CatchExceptions is on: a cancelled fibre unwinds by
+      design.  Blaise programs only. }
+    property BreakOnFiberCancel: Boolean read FBreakOnFiberCancel write FBreakOnFiberCancel;
     { Exception info from the last HandleExceptionBreakpoint call.
       IsValid=False if the last stop was not an exception. Cleared at Run/Continue/Step. }
     property LastException: TExceptionInfo read FLastException;
@@ -227,6 +377,7 @@ begin
   SetLength(FBreakpoints, 0);
   FRaiseBreakpointAddr := 0;
   FCatchExceptions := True;
+  FBreakOnFiberCancel := False;
   FSourceCache := TDictionary<String, TStringList>.Create();
   FSelectedFrameIndex := 0;
   FFrameCacheValid := False;
@@ -256,6 +407,7 @@ begin
 
   FSourceCache.Free();
   FTypeSystem.Free();
+  FFibreReader.Free();
   inherited Destroy();
 end;
 
@@ -448,6 +600,7 @@ begin
       WriteLn(StdErr, '[DEBUG] no raise hook (_Raise or fpc_raiseexception) — exception catching disabled');
   end;
 
+  AttachFibreTable();
 end;
 
 { Execution control }
@@ -511,7 +664,7 @@ begin
     WriteLn(StdErr, '[INFO] Continuing process...');
 
   repeat
-    if not FProcessController.Resume() then
+    if not ResumeProcess() then
     begin
       WriteLn(StdErr, '[ERROR] Failed to continue process');
       Exit;
@@ -559,7 +712,8 @@ begin
     BpAddr := FProcessController.GetLastBreakpointAddress();
     if (FRaiseBreakpointAddr <> 0) and (BpAddr = FRaiseBreakpointAddr) then
     begin
-      if FCatchExceptions then
+      if FCatchExceptions and
+         ((not FRaiseIsBlaise) or FBreakOnFiberCancel or not RaisedIsFiberCancel()) then
       begin
         HandleExceptionBreakpoint();
         Result := True;
@@ -567,9 +721,13 @@ begin
       end
       else
       begin
-        { Exception catching disabled — silently resume }
+        { Exception catching disabled, or a fibre cancellation not wanted
+          (BreakOnFiberCancel) — silently resume }
         if gVerbose then
-          WriteLn(StdErr, '[DEBUG] Exception raised but catching disabled — continuing');
+          if FCatchExceptions then
+            WriteLn(StdErr, '[DEBUG] EFiberCancelled raised, not breaking — continuing')
+          else
+            WriteLn(StdErr, '[DEBUG] Exception raised but catching disabled — continuing');
         ConditionMet := False;
       end;
     end;
@@ -656,7 +814,7 @@ begin
 
   if gVerbose then WriteLn(StdErr, '[INFO] Stepping...');
 
-  if not FProcessController.Step() then
+  if not StepProcess() then
   begin
     WriteLn(StdErr, '[ERROR] Failed to step');
     Exit;
@@ -672,15 +830,20 @@ var
   CurrentLine: TLineInfo;
   NextLineNum: UInt32;
   LineEntries: TLineInfoArray;
-  I: Int;
+  I, I2: Int;
   TempBreakpoints: array of TBreakpointHandle;
   BreakpointHit: Boolean;
   CurrentScope: TFunctionInfo;
   HasScope: Boolean;
   InScope: Boolean;
+  StepFibre: UInt64;
+  Owned: array of UInt64;
+  UserBp: Boolean;
+  Wait: TStepWait;
 begin
   Result := False;
   FLastException.IsValid := False;
+  FFibreStepMessage := '';
   ResetSelectedFrame();
 
   if FState <> dsPaused then
@@ -742,6 +905,8 @@ begin
   if gVerbose then
     WriteLn(StdErr, '[DEBUG] StepLine: scanning ', Length(LineEntries), ' entries, currentLine=', CurrentLine.LineNumber);
   SetLength(TempBreakpoints, 0);
+  SetLength(Owned, 0);
+  StepFibre := RunningFibreId();
   for I := 0 to High(LineEntries) do
   begin
     if gVerbose then
@@ -768,6 +933,10 @@ begin
       if InScope then
       begin
         // Set temporary breakpoint at this address
+        UserBp := False;
+        I2 := FindBreakpointByAddress(LineEntries[I].Address);
+        if I2 >= 0 then
+          UserBp := FBreakpoints[I2].Active;
         SetLength(TempBreakpoints, Length(TempBreakpoints) + 1);
         TempBreakpoints[High(TempBreakpoints)] := SetBreakpoint('0x' + IntToHex(LineEntries[I].Address, 1));
         if TempBreakpoints[High(TempBreakpoints)] = -1 then
@@ -776,6 +945,11 @@ begin
         end
         else
         begin
+          if not UserBp then
+          begin
+            SetLength(Owned, Length(Owned) + 1);
+            Owned[High(Owned)] := LineEntries[I].Address;
+          end;
           if gVerbose then
             WriteLn(StdErr, '[DEBUG] Set temp breakpoint at line ', LineEntries[I].LineNumber,
                     ' (0x', IntToHex(LineEntries[I].Address, 16), ')');
@@ -803,8 +977,10 @@ begin
 
   if gVerbose then WriteLn(StdErr, '[INFO] Stepping to next line...');
 
-  // Continue until we hit one of the temporary breakpoints
-  if not FProcessController.Resume() then
+  // Continue until we hit one of the temporary breakpoints (in this fibre,
+  // when the program has a fibre table)
+  Wait := ResumeForFibreStep(StepFibre, Owned);
+  if Wait = swFailed then
   begin
     WriteLn(StdErr, '[ERROR] Failed to continue');
     // Clean up temporary breakpoints only if still attached
@@ -818,11 +994,20 @@ begin
   end;
 
   // Check if process exited during continue
-  if FProcessController.GetCurrentAddress() = 0 then
+  if Wait = swTerminated then
   begin
     WriteLn(StdErr, '[INFO] Process terminated during step');
     FState := dsTerminated;
     // Don't try to clean up breakpoints - process is dead
+    Exit(True);
+  end;
+
+  if Wait = swFibreEnded then
+  begin
+    ReportFibreEnded(StepFibre);
+    for I := 0 to High(TempBreakpoints) do
+      if TempBreakpoints[I] <> -1 then
+        RemoveBreakpoint(TempBreakpoints[I]);
     Exit(True);
   end;
 
@@ -901,7 +1086,7 @@ begin
       end;
       SetTemporary(TempBp);
 
-      if not FProcessController.Resume() then
+      if not ResumeProcess() then
       begin
         WriteLn(StdErr, '[ERROR] Failed to continue to program entry');
         Exit;
@@ -936,7 +1121,7 @@ begin
     // inside mapped user code.
     MaxSteps := 2000000;
     repeat
-      if not FProcessController.Step() then
+      if not StepProcess() then
       begin
         WriteLn(StdErr, '[ERROR] Failed to single-step');
         Exit;
@@ -983,7 +1168,7 @@ begin
     Exit;
   end;
   repeat
-    if not FProcessController.Step() then
+    if not StepProcess() then
     begin
       WriteLn(StdErr, '[ERROR] Failed to single-step');
       Exit;
@@ -1019,6 +1204,8 @@ begin
             ReportStepStop();
             Exit(True);
           end;
+          rrFibreEnded:
+            Exit(True);
           rrTerminated:
           begin
             WriteLn(StdErr, '[INFO] Process terminated during step');
@@ -1039,7 +1226,7 @@ begin
           to reach, so let the program run on. }
         if gVerbose then
           WriteLn(StdErr, '[INFO] StepInto: left code with debug info; continuing');
-        if not FProcessController.Resume() then
+        if not ResumeProcess() then
         begin
           WriteLn(StdErr, '[ERROR] Failed to continue');
           Exit;
@@ -1086,8 +1273,12 @@ var
   Owned: Boolean;
   Regs: TRegisters;
   StopAddr, SP: UInt64;
+  StepFibre: UInt64;
+  OwnedAddr: array of UInt64;
+  Wait: TStepWait;
 begin
   Result := rrFailed;
+  StepFibre := RunningFibreId();
   { A breakpoint the user already has there stays theirs. }
   Owned := FindBreakpointByAddress(AReturnAddr) < 0;
   if not Owned then
@@ -1098,15 +1289,27 @@ begin
     WriteLn(StdErr, '[ERROR] Failed to set breakpoint at return address');
     Exit;
   end;
+  SetLength(OwnedAddr, 0);
+  if Owned then
+  begin
+    SetLength(OwnedAddr, 1);
+    OwnedAddr[0] := AReturnAddr;
+  end;
   try
     repeat
-      if not FProcessController.Resume() then
+      Wait := ResumeForFibreStep(StepFibre, OwnedAddr);
+      if Wait = swFailed then
       begin
         WriteLn(StdErr, '[ERROR] Failed to continue');
         Exit;
       end;
-      if FProcessController.GetCurrentAddress() = 0 then
+      if Wait = swTerminated then
         Exit(rrTerminated);
+      if Wait = swFibreEnded then
+      begin
+        ReportFibreEnded(StepFibre);
+        Exit(rrFibreEnded);
+      end;
       StopAddr := FProcessController.GetLastBreakpointAddress();
       if StopAddr = 0 then
         StopAddr := FProcessController.GetCurrentAddress();
@@ -1123,6 +1326,122 @@ begin
     if Owned and (FState = dsPaused) then
       RemoveBreakpoint(Handle);
   end;
+end;
+
+{ The fibre running on the stop thread: the entry whose context is the
+  thread's active context in the per-thread table. }
+function TDebuggerEngine.RunningFibreId: UInt64;
+var
+  Ctx: UInt64;
+  I: Int;
+  E: TFibreEntry;
+begin
+  Result := 0;
+  if (FFibreReader = nil) or (FStopThread = 0) then
+    Exit;
+  Ctx := FFibreReader.CurrentContextOfThread(FStopThread);
+  if Ctx = 0 then
+    Exit;
+  for I := 0 to FFibreReader.FibreCount() - 1 do
+    if FFibreReader.GetFibre(I, E) and (E.State <> FIBRE_STATE_FREE) and
+       (E.Context = Ctx) then
+    begin
+      Result := E.Id;
+      Exit;
+    end;
+end;
+
+function TDebuggerEngine.FibreRunsOnStopThread(AId: UInt64): Boolean;
+var
+  Entry: TFibreEntry;
+  Ctx: UInt64;
+begin
+  Result := False;
+  if (FFibreReader = nil) or (AId = 0) or (FStopThread = 0) then
+    Exit;
+  Ctx := FFibreReader.CurrentContextOfThread(FStopThread);
+  if Ctx = 0 then
+    Exit;
+  if not FFibreReader.EntryByID(AId, Entry) then
+    Exit;
+  Result := Entry.Context = Ctx;
+end;
+
+{ True when the fibre has left the table or finished: done, failed or
+  cancelled.  The table was re-read at the resume. }
+function TDebuggerEngine.FibreEnded(AId: UInt64): Boolean;
+var
+  Entry: TFibreEntry;
+begin
+  Result := False;
+  if (FFibreReader = nil) or (AId = 0) then
+    Exit;
+  if FFibreReader.Status() <> ftsOk then
+    Exit;
+  if not FFibreReader.EntryByID(AId, Entry) then
+    Exit(True);
+  Result := (Entry.State = FIBRE_STATE_DONE) or
+            (Entry.State = FIBRE_STATE_FAILED) or
+            (Entry.State = FIBRE_STATE_CANCELLED);
+end;
+
+procedure TDebuggerEngine.ReportFibreEnded(AFibre: UInt64);
+begin
+  FFibreStepMessage := 'fibre ' + IntToStr(Int64(AFibre)) +
+    ' exited or was cancelled before the step completed; stopped in another fibre';
+  WriteLn('[INFO] ', FFibreStepMessage);
+end;
+
+function TDebuggerEngine.ResumeForFibreStep(AFibre: UInt64;
+  const AOwned: array of UInt64): TStepWait;
+var
+  Stop: UInt64;
+  I: Int;
+  Mine: Boolean;
+begin
+  repeat
+    if not ResumeProcess() then
+      Exit(swFailed);
+    if FProcessController.GetCurrentAddress() = 0 then
+      Exit(swTerminated);
+    if AFibre = 0 then
+      Exit(swStopped);
+    Stop := FProcessController.GetLastBreakpointAddress();
+    if Stop = 0 then
+      Stop := FProcessController.GetCurrentAddress();
+    if (FRaiseBreakpointAddr <> 0) and (Stop = FRaiseBreakpointAddr) and
+       FRaiseIsBlaise and not FBreakOnFiberCancel and RaisedIsFiberCancel() then
+    begin
+      { The raise hook of Blaise: a fibre cancellation (EFiberCancelled)
+        raised in the fibre this step follows ends the step, one raised in
+        another fibre is skipped, as Resume skips it.  Any other raise
+        stops the step as without fibres. }
+      if FibreRunsOnStopThread(AFibre) then
+        Exit(swFibreEnded);
+    end
+    else
+    begin
+      Mine := False;
+      for I := 0 to High(AOwned) do
+        if AOwned[I] = Stop then
+          Mine := True;
+      { Any other stop (a user breakpoint, an exception, a signal, a
+        pause) is the step's end, as without fibres; the message is added
+        when the fibre is gone }
+      if not Mine then
+      begin
+        if FibreEnded(AFibre) then
+          Exit(swFibreEnded);
+        Exit(swStopped);
+      end;
+      if FibreRunsOnStopThread(AFibre) then
+        Exit(swStopped);
+      { Another fibre ran the same code.  Keep going, unless the fibre this
+        step follows is gone: it would never reach its breakpoint. }
+      if FibreEnded(AFibre) then
+        Exit(swFibreEnded);
+    end;
+  until False;
 end;
 
 procedure TDebuggerEngine.ReportStepStop;
@@ -1154,9 +1473,14 @@ var
   CurrentLine: TLineInfo;
   FuncInfo: TFunctionInfo;
   AtEntry: Boolean;
+  StepFibre: UInt64;
+  OwnedAddr: array of UInt64;
+  Wait: TStepWait;
+  Existing: Int;
 begin
   Result := False;
   FLastException.IsValid := False;
+  FFibreStepMessage := '';
   ResetSelectedFrame();
 
   if FState <> dsPaused then
@@ -1186,6 +1510,14 @@ begin
   if gVerbose then
     WriteLn(StdErr, '[DEBUG] StepOut: return address = 0x', IntToHex(ReturnAddr, 1));
 
+  StepFibre := RunningFibreId();
+  SetLength(OwnedAddr, 0);
+  Existing := FindBreakpointByAddress(ReturnAddr);
+  if (Existing < 0) or not FBreakpoints[Existing].Active then
+  begin
+    SetLength(OwnedAddr, 1);
+    OwnedAddr[0] := ReturnAddr;
+  end;
   TempBp := SetBreakpoint('0x' + IntToHex(ReturnAddr, 1));
   if TempBp = -1 then
   begin
@@ -1193,7 +1525,8 @@ begin
     Exit;
   end;
 
-  if not FProcessController.Resume() then
+  Wait := ResumeForFibreStep(StepFibre, OwnedAddr);
+  if Wait = swFailed then
   begin
     WriteLn(StdErr, '[ERROR] Failed to continue');
     if FState = dsPaused then
@@ -1201,10 +1534,18 @@ begin
     Exit;
   end;
 
-  if FProcessController.GetCurrentAddress() = 0 then
+  if Wait = swTerminated then
   begin
     WriteLn(StdErr, '[INFO] Process terminated during step-out');
     FState := dsTerminated;
+    Result := True;
+    Exit;
+  end;
+
+  if Wait = swFibreEnded then
+  begin
+    ReportFibreEnded(StepFibre);
+    RemoveBreakpoint(TempBp);
     Result := True;
     Exit;
   end;
@@ -1576,6 +1917,36 @@ begin
     FLastException.SourceLine := 0;
   end;
 
+end;
+
+function TDebuggerEngine.RaisedIsFiberCancel: Boolean;
+const
+  { typeinfo layout as in HandleBlaiseRaise: parent at +0, class name at +16 }
+  TI_PARENT = 0;
+  TI_CLASSNAME = 16;
+  MAX_DEPTH = 64;
+var
+  Regs: TRegisters;
+  ObjPtr, VTable, TI, NamePtr: UInt64;
+  Depth: Int;
+begin
+  Result := False;
+  if not FProcessController.GetRegisters(Regs) then
+    Exit;
+  if not FArchAdapter.GetArgument(Regs, 0, ObjPtr) then
+    Exit;
+  if (ObjPtr = 0) or not ReadWord(ObjPtr, VTable) or not ReadWord(VTable, TI) then
+    Exit;
+  Depth := 0;
+  while (TI <> 0) and (Depth < MAX_DEPTH) and not Result do
+  begin
+    if ReadWord(TI + TI_CLASSNAME, NamePtr) and (NamePtr <> 0) and
+       (ReadBlaiseString(NamePtr) = 'EFiberCancelled') then
+      Result := True
+    else if not ReadWord(TI + TI_PARENT, TI) then
+      TI := 0;
+    Inc(Depth);
+  end;
 end;
 
 function TDebuggerEngine.ReadWord(AAddr: UInt64; out AValue: UInt64): Boolean;
@@ -2178,8 +2549,10 @@ var
   Entry: TWatchpointEntry;
   WatchSize: Byte;
   CurVal: TVariableValue;
+  FibreEntry: TFibreEntry;
 begin
   Result := False;
+  FWatchWarning := '';
 
   if FState = dsIdle then
   begin
@@ -2227,6 +2600,12 @@ begin
     else
       Addr := 0;
   end
+  else if VarInfo.LocationExpr = 6 then
+  begin
+    { Fibre-local threadvar: no table or no context leaves Addr 0 }
+    if not FTypeSystem.FibreLocalAddress(VarInfo.LocationData, Addr) then
+      Addr := 0;
+  end
   else
     Addr := VarInfo.Address;
 
@@ -2255,7 +2634,7 @@ begin
   CurVal := EvaluateExpression(VarName);
 
   { Set hardware watchpoint }
-  Slot := FProcessController.SetWatchpoint(Addr, WatchSize, WatchType);
+  Slot := ArmWatchOnThread(Addr, WatchSize, WatchType);
   if Slot < 0 then
   begin
     WriteLn(StdErr, '[ERROR] Cannot set watchpoint (all 4 hardware slots in use)');
@@ -2277,7 +2656,42 @@ begin
   FWatchpoints[High(FWatchpoints)] := Entry;
 
   WriteLn(StdErr, '[INFO] Watchpoint set on ', VarName, ' at $', IntToHex(Addr, 16), ' (slot ', Slot, ')');
+  if WatchInFibreSlotBlock(Addr, WatchSize, FibreEntry) then
+  begin
+    FWatchWarning := '[WARN] Watchpoint on ' + VarName + ': this address lies in a fibre-local ' +
+      'slot block (fibre ' + IntToStr(Int64(FibreEntry.Id)) + '); a hardware watchpoint is armed ' +
+      'per OS thread, so it watches only the threads it was armed on and does not follow the ' +
+      'fibre if it migrates to another thread';
+    WriteLn(StdErr, FWatchWarning);
+  end;
   Result := True;
+end;
+
+function TDebuggerEngine.ArmWatchOnThread(Addr: UInt64; Size: Byte;
+  WatchType: TWatchpointType): Int;
+begin
+  { The adapter decides which OS threads carry the debug registers.  A later
+    re-arm at each fibre switch (decision D1, watchpoint migration) goes
+    through this function too. }
+  Result := FProcessController.SetWatchpoint(Addr, Size, WatchType);
+end;
+
+function TDebuggerEngine.WatchInFibreSlotBlock(Addr: UInt64; Size: Byte;
+  out Entry: TFibreEntry): Boolean;
+var
+  I: Int;
+  Hi: UInt64;
+begin
+  Result := False;
+  if (FFibreReader = nil) or (FFibreReader.Status() <> ftsOk) then
+    Exit;
+  Hi := Addr + UInt64(Size);
+  for I := 0 to FFibreReader.FibreCount() - 1 do
+    if FFibreReader.GetFibre(I, Entry) and (Entry.State <> FIBRE_STATE_FREE) and
+       (Entry.SlotBlock <> 0) and (Entry.SlotSize > 0) then
+      { overlap of [Addr, Hi) with [SlotBlock, SlotBlock + SlotSize) }
+      if (Addr < Entry.SlotBlock + UInt64(Entry.SlotSize)) and (Entry.SlotBlock < Hi) then
+        Exit(True);
 end;
 
 function TDebuggerEngine.RemoveWatch(const VarName: String): Boolean;
@@ -2558,7 +2972,7 @@ begin
         end;
         if RBP <> 0 then
         begin
-          SelfAddr := RBP + SelfVarInfo.LocationData;
+          SelfAddr := RBP + UInt64(Int64(SelfVarInfo.LocationData));
           FillByte(PtrBuf, SizeOf(PtrBuf), 0);
           if FProcessController.ReadMemory(SelfAddr, 8, @PtrBuf) then
           begin
@@ -2893,7 +3307,7 @@ begin
       RBP := FProcessController.GetLastBreakpointRBP();
       if RBP = 0 then RBP := FProcessController.GetFrameBasePointer();
     end;
-    BaseAddr := RBP + VarInfo.LocationData;
+    BaseAddr := RBP + UInt64(Int64(VarInfo.LocationData));
   end
   else if VarInfo.LocationExpr = 3 then
   begin
@@ -2918,6 +3332,11 @@ begin
     else
       BaseAddr := 0;
   end
+  else if VarInfo.LocationExpr = 6 then
+  begin
+    if not FTypeSystem.FibreLocalAddress(VarInfo.LocationData, BaseAddr) then
+      BaseAddr := 0;
+  end
   else if VarInfo.LocationExpr = 5 then
   begin
     { Open-array parameter: the data slot holds the data pointer (no heap
@@ -2930,7 +3349,7 @@ begin
       RBP := FProcessController.GetLastBreakpointRBP();
       if RBP = 0 then RBP := FProcessController.GetFrameBasePointer();
     end;
-    BaseAddr := RBP + VarInfo.LocationData;
+    BaseAddr := RBP + UInt64(Int64(VarInfo.LocationData));
   end
   else
     BaseAddr := VarInfo.Address;
@@ -3109,7 +3528,7 @@ begin
       RBP := FProcessController.GetLastBreakpointRBP();
       if RBP = 0 then RBP := FProcessController.GetFrameBasePointer();
     end;
-    Addr := RBP + VarInfo.LocationData;
+    Addr := RBP + UInt64(Int64(VarInfo.LocationData));
   end
   else if VarInfo.LocationExpr = 3 then
   begin
@@ -3132,6 +3551,12 @@ begin
     if RBP <> 0 then
       Addr := RBP + UInt64(Int64(VarInfo.LocationData))
     else
+      Addr := 0;
+  end
+  else if VarInfo.LocationExpr = 6 then
+  begin
+    { Fibre-local threadvar: no table or no context leaves Addr 0 }
+    if not FTypeSystem.FibreLocalAddress(VarInfo.LocationData, Addr) then
       Addr := 0;
   end
   else
@@ -3234,13 +3659,11 @@ begin
   end;
 end;
 
-function TDebuggerEngine.GetCallStack(Limit: Int = 0): TStringArray;
+function TDebuggerEngine.FormatFrames(const Frames: TStackFrameArray): TStringArray;
 var
-  Frames: TStackFrameArray;
   I: Int;
   Addr: String;
 begin
-  Frames := GetStackFrames(Limit);
   SetLength(Result, Length(Frames));
   for I := 0 to High(Frames) do
   begin
@@ -3254,6 +3677,17 @@ begin
     else
       Result[I] := Format('#%d %s (%s)', [I, Frames[I].FunctionName, Addr]);
   end;
+end;
+
+function TDebuggerEngine.GetCallStack(Limit: Int = 0): TStringArray;
+begin
+  Result := FormatFrames(GetStackFrames(Limit));
+end;
+
+function TDebuggerEngine.GetCallStackFrom(const AStart: TRegisters;
+  Limit: Int = 0): TStringArray;
+begin
+  Result := FormatFrames(GetStackFramesFrom(AStart, Limit));
 end;
 
 function TDebuggerEngine.GetCurrentLocation(out FileName: String; out LineNumber: Int): Boolean;
@@ -3273,9 +3707,12 @@ begin
   Result := True;
 end;
 
-function TDebuggerEngine.GetStackFrames(Limit: Int = 0): TStackFrameArray;
+{ The frame-pointer walk and the unwind-table walk, from a register set.
+  Nothing here reads the process's own registers: the callers pass the set,
+  so the same walk serves the stopped thread and a parked fibre. }
+function TDebuggerEngine.WalkFrames(const AStart: TRegisters; AStartFP: UInt64;
+  ALimit: Int; ABounded: Boolean; ALo, AHi: UInt64; AHooks: Boolean): TStackFrameArray;
 var
-  Regs: TRegisters;
   FramePtr: UInt64;
   StackPtr: UInt64;
   RetAddr: UInt64;
@@ -3283,27 +3720,29 @@ var
   UnwindEntry: TUnwindEntry;
   CFA: UInt64;
   Step: Int;
+  Bounds: Boolean;
+  PtrSz: UInt64;
 begin
   SetLength(Result, 0);
   FrameCount := 0;
+  PtrSz := FArchAdapter.GetPointerSize();
+  { A range the table did not fill in cannot be enforced }
+  Bounds := ABounded and (AHi > ALo);
 
-  { Get current registers }
-  if not FProcessController.GetRegisters(Regs) then
-  begin
-    if gVerbose then WriteLn(StdErr, '[DEBUG] Failed to get registers for callstack');
-    Exit;
-  end;
-
-  FramePtr := FArchAdapter.GetFramePointer(Regs);
-  StackPtr := Regs.SP;
-  RetAddr := Regs.PC;
+  FramePtr := AStartFP;
+  StackPtr := AStart.SP;
+  RetAddr := AStart.PC;
 
   while ((FramePtr <> 0) or (StackPtr <> 0)) and
-        ((Limit = 0) or (FrameCount < Limit)) do
+        ((ALimit = 0) or (FrameCount < ALimit)) do
   begin
     SetLength(Result, FrameCount + 1);
     Result[FrameCount] := MakeStackFrame(FrameCount, RetAddr);
     Inc(FrameCount);
+
+    { A fibre's stack ends at its entry trampoline }
+    if ABounded and IsFibreTrampoline(RetAddr) then
+      Break;
 
     { Stopped at the start of a hook (_Raise, _RuntimeError): the frame
       is not built, so the frame pointer is still the caller's and the
@@ -3314,11 +3753,11 @@ begin
       pointer, and walk on as usual.  (No bare Continue in this class: it
       names TDebuggerEngine.Resume, which resumes the program.) }
     Step := -1;
-    if FrameCount = 1 then
+    if AHooks and (FrameCount = 1) then
       Step := HookEntryStep(RetAddr);
     if Step >= 0 then
     begin
-      if not FArchAdapter.GetCallerAtEntry(Regs, Step, StackPtr, RetAddr) then
+      if not FArchAdapter.GetCallerAtEntry(AStart, Step, StackPtr, RetAddr) then
         Break;
     end
     { Try unwind info first, fall back to frame-pointer walking }
@@ -3328,6 +3767,8 @@ begin
         CFA := StackPtr + UInt64(Int64(UnwindEntry.CFAOffset))
       else
         CFA := FramePtr + UInt64(Int64(UnwindEntry.CFAOffset));
+      if Bounds and ((CFA < ALo) or (CFA > AHi)) then
+        Break;
       if not ReadWord(CFA + UInt64(Int64(UnwindEntry.RetAddrOffset)), RetAddr) then
         Break;
       if not ReadWord(CFA + UInt64(Int64(UnwindEntry.SavedBPOffset)), FramePtr) then
@@ -3341,13 +3782,209 @@ begin
         return address }
       if FramePtr = 0 then
         Break;
+      if Bounds and ((FramePtr < ALo) or (FramePtr + UInt64(2 * PtrSz) > AHi)) then
+        Break;
       if not ReadWord(FramePtr + FArchAdapter.GetPointerSize(), RetAddr) then
         Break;
       if not ReadWord(FramePtr, FramePtr) then
         Break;
       StackPtr := 0;
     end;
+
+    { A return address of zero ends a fibre's chain }
+    if ABounded and (RetAddr = 0) then
+      Break;
   end;
+end;
+
+function TDebuggerEngine.GetStackFramesFrom(const AStart: TRegisters;
+  Limit: Int = 0): TStackFrameArray;
+begin
+  Result := WalkFrames(AStart, FArchAdapter.GetFramePointer(AStart), Limit,
+    False, 0, 0, True);
+end;
+
+function TDebuggerEngine.GetStackFrames(Limit: Int = 0): TStackFrameArray;
+var
+  Regs: TRegisters;
+begin
+  if FSelFibreId <> 0 then
+  begin
+    if FSelParked then
+    begin
+      { Registers built from the table entry: the walk never starts inside
+        the switch routine }
+      FillByte(Regs, SizeOf(Regs), 0);
+      Regs.PC := FSelPC;
+      Regs.SP := FSelSP;
+      Result := WalkFrames(Regs, FSelFP, Limit, True, FSelLo, FSelHi, False);
+      Exit;
+    end;
+    { A running fibre: the stopped thread's registers, within its stack }
+    if FProcessController.GetRegisters(Regs) then
+    begin
+      Result := WalkFrames(Regs, FArchAdapter.GetFramePointer(Regs), Limit,
+        True, FSelLo, FSelHi, True);
+      Exit;
+    end;
+  end;
+
+  SetLength(Result, 0);
+  { Get current registers }
+  if not FProcessController.GetRegisters(Regs) then
+  begin
+    if gVerbose then WriteLn(StdErr, '[DEBUG] Failed to get registers for callstack');
+    Exit;
+  end;
+  Result := GetStackFramesFrom(Regs, Limit);
+end;
+
+{ Fibres }
+
+{ The table's function name for the trampoline may carry its unit name:
+  compare what follows the last dot. }
+function TDebuggerEngine.IsFibreTrampoline(AAddr: UInt64): Boolean;
+var
+  FuncInfo: TFunctionInfo;
+  Name: String;
+  P: Int;
+begin
+  Result := False;
+  if not FDebugInfoReader.FindFunctionByAddress(AAddr, FuncInfo) then
+    Exit;
+  Name := FuncInfo.Name;
+  P := Pos('.', Name);
+  while P >= 0 do
+  begin
+    Name := Copy(Name, P + 1, Length(Name));
+    P := Pos('.', Name);
+  end;
+  Result := SameText(Name, 'FiberTrampoline');
+end;
+
+{ Runtime ABI, "The context-switch frame": the switch routine saves six
+  registers over the return address on x86-64 (the caller's frame starts
+  56 bytes above the saved SP) and a 160-byte block on arm64. }
+function TDebuggerEngine.ResumedStackPointer(ASavedSP: UInt64): UInt64;
+begin
+  case FArchAdapter.GetArch() of
+    caX86_64: Result := ASavedSP + 56;
+    caAArch64: Result := ASavedSP + 160;
+  else
+    Result := 0;
+  end;
+end;
+
+procedure TDebuggerEngine.AttachFibreTable;
+var
+  Loc: TFibreTableLocator;
+begin
+  RefreshStopThread();
+  FFibreReader.Free();
+  FFibreReader := nil;
+  FTypeSystem.FibreTable := nil;
+  FTypeSystem.TlsTemplateAddr := 0;
+  FSelFibreId := 0;
+  FTypeSystem.SelectedFibre := 0;
+  if not FDebugInfoReader.FindFibreTableLocator(Loc) then
+    Exit;
+  FFibreReader := TFibreTableReader.Create();
+  FFibreReader.Attach(FProcessController, Loc);
+  FTypeSystem.FibreTable := FFibreReader;
+  FTypeSystem.TlsTemplateAddr := Loc.TlsTemplateAddr;
+end;
+
+function TDebuggerEngine.FibreTable: IFibreTable;
+begin
+  Result := FFibreReader;
+end;
+
+function TDebuggerEngine.StopThreadId: UInt64;
+begin
+  Result := FStopThread;
+end;
+
+procedure TDebuggerEngine.RefreshStopThread;
+begin
+  FStopThread := FProcessController.GetStopThreadId();
+  FTypeSystem.StoppedOsThread := FStopThread;
+end;
+
+function TDebuggerEngine.ResumeProcess: Boolean;
+begin
+  FSelFibreId := 0;
+  FSelParked := False;
+  FTypeSystem.SelectedFibre := 0;
+  if FFibreReader <> nil then
+    FFibreReader.Invalidate();
+  Result := FProcessController.Resume();
+  if FFibreReader <> nil then
+    FFibreReader.Invalidate();
+  RefreshStopThread();
+end;
+
+function TDebuggerEngine.StepProcess: Boolean;
+begin
+  FSelFibreId := 0;
+  FSelParked := False;
+  FTypeSystem.SelectedFibre := 0;
+  if FFibreReader <> nil then
+    FFibreReader.Invalidate();
+  Result := FProcessController.Step();
+  if FFibreReader <> nil then
+    FFibreReader.Invalidate();
+  RefreshStopThread();
+end;
+
+function TDebuggerEngine.SelectFibre(Id: UInt64): Boolean;
+var
+  Entry: TFibreEntry;
+  Regs: TRegisters;
+begin
+  Result := False;
+  if Id = 0 then
+  begin
+    FSelFibreId := 0;
+    FSelParked := False;
+    FTypeSystem.SelectedFibre := 0;
+    ResetSelectedFrame();
+    Exit(True);
+  end;
+  if FFibreReader = nil then
+    Exit;
+  if not FFibreReader.EntryByID(Id, Entry) then
+    Exit;
+
+  if Entry.CurOsThread <> 0 then
+  begin
+    { Running: the registers of the thread that runs it.  The ports give
+      the registers of the stop thread only. }
+    if (FStopThread = 0) or (Entry.CurOsThread <> FStopThread) then
+      Exit;
+    if not FProcessController.GetRegisters(Regs) then
+      Exit;
+    FSelParked := False;
+  end
+  else
+  begin
+    if not Entry.SavedValid then
+      Exit;
+    FSelParked := True;
+    FSelPC := Entry.SavedPC;
+    FSelSP := ResumedStackPointer(Entry.SavedSP);
+    FSelFP := Entry.SavedFP;
+  end;
+  FSelLo := Entry.StackBase;
+  FSelHi := Entry.StackBase + UInt64(Entry.StackSize);
+  if Entry.StackSize <= 0 then
+    FSelHi := 0;
+  FSelFibreId := Id;
+  FTypeSystem.SelectedFibre := Id;
+  { The selected stack's frame 0 becomes the selected frame }
+  FSelectedFrameIndex := 0;
+  FFrameCacheValid := False;
+  ApplyFrameOverrides();
+  Result := True;
 end;
 
 { Source listing }
@@ -3440,12 +4077,22 @@ begin
   if not FProcessController.GetRegisters(Regs) then
     Exit;
 
-  FramePtr := FProcessController.GetLastBreakpointRBP();
-  if FramePtr = 0 then
-    FramePtr := FArchAdapter.GetFramePointer(Regs);
-  RetAddr := FProcessController.GetLastBreakpointAddress();
-  if RetAddr = 0 then
-    RetAddr := Regs.PC;
+  if (FSelFibreId <> 0) and FSelParked then
+  begin
+    { A parked fibre: its frame 0 is the saved frame pointer and resume
+      address from its table entry }
+    FramePtr := FSelFP;
+    RetAddr := FSelPC;
+  end
+  else
+  begin
+    FramePtr := FProcessController.GetLastBreakpointRBP();
+    if FramePtr = 0 then
+      FramePtr := FArchAdapter.GetFramePointer(Regs);
+    RetAddr := FProcessController.GetLastBreakpointAddress();
+    if RetAddr = 0 then
+      RetAddr := Regs.PC;
+  end;
 
   while (FramePtr <> 0) and (Count < 256) do
   begin
@@ -3454,6 +4101,16 @@ begin
     FFrameRBPs[Count] := FramePtr;
     FFrameRIPs[Count] := RetAddr;
     Inc(Count);
+
+    { A selected fibre's stack ends at its trampoline and at its bounds }
+    if FSelFibreId <> 0 then
+    begin
+      if IsFibreTrampoline(RetAddr) then
+        Break;
+      if (FSelHi > FSelLo) and ((FramePtr < FSelLo) or
+         (FramePtr + UInt64(2 * FArchAdapter.GetPointerSize()) > FSelHi)) then
+        Break;
+    end;
 
     if not ReadWord(FramePtr + FArchAdapter.GetPointerSize(), RetAddr) then
       Break;
@@ -3466,6 +4123,10 @@ end;
 
 procedure TDebuggerEngine.ResetSelectedFrame;
 begin
+  { A resume ends a fibre selection: the fibre's saved registers are stale }
+  FSelFibreId := 0;
+  FSelParked := False;
+  FTypeSystem.SelectedFibre := 0;
   FSelectedFrameIndex := 0;
   FFrameCacheValid := False;
   FTypeSystem.OverrideRBP := 0;
@@ -3490,13 +4151,22 @@ end;
 
 procedure TDebuggerEngine.ApplyFrameOverrides;
 begin
-  if FSelectedFrameIndex = 0 then
+  { Frame 0 of a parked fibre is not the stop thread's frame: its locals
+    come from the fibre's saved frame pointer too }
+  if (FSelectedFrameIndex = 0) and not ((FSelFibreId <> 0) and FSelParked) then
   begin
     FTypeSystem.OverrideRBP := 0;
     FTypeSystem.OverrideRIP := 0;
   end
   else
   begin
+    BuildFrameCache();
+    if FSelectedFrameIndex >= Length(FFrameRBPs) then
+    begin
+      FTypeSystem.OverrideRBP := 0;
+      FTypeSystem.OverrideRIP := 0;
+      Exit;
+    end;
     FTypeSystem.OverrideRBP := FFrameRBPs[FSelectedFrameIndex];
     FTypeSystem.OverrideRIP := FFrameRIPs[FSelectedFrameIndex];
   end;

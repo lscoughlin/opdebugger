@@ -9,7 +9,7 @@
 A debug information format designed for Object Pascal, and PDR (Pascal Debug Reference), the debugger that reads it.  The https://github.com/graemeg/blaise[Blaise] compiler and an OPDF-capable Free Pascal Compiler (FPC) both produce it.
 
 image:https://img.shields.io/badge/version-0.5.0-blue.svg[Version]
-image:https://img.shields.io/badge/builds%20with-FPC%203.2.2+-blue.svg[FPC Version]
+image:https://img.shields.io/badge/builds%20with-Blaise-blue.svg[Blaise]
 image:https://img.shields.io/badge/license-BSD--3--Clause-green.svg[License]
 
 toc::[]
@@ -51,7 +51,7 @@ This is a multi-module project built with https://github.com/graemeg/pasbuild[Pa
 
 == Building
 
-Requires https://github.com/graemeg/pasbuild[PasBuild] and FPC 3.2.2 or later.  PDR itself is built with a stock FPC; only the FPC-produced test programs need an OPDF-capable compiler.
+Requires https://github.com/graemeg/pasbuild[PasBuild] and a Blaise compiler (`project.xml` names Blaise, minimum 0.17.0-SNAPSHOT).  PDR is built with Blaise.  The FPC suite (`tests/integration`) also needs an OPDF-capable FPC (`-gO`) to build its test programs.
 
 [source,bash]
 ----
@@ -74,7 +74,7 @@ Each suite compiles its test programs, drives the debugger with a command script
 |===
 |Suite |Covers
 
-|`tests/integration-blaise` |40 programs compiled by Blaise: the main suite, run on every supported platform
+|`tests/integration-blaise` |44 programs compiled by Blaise: the main suite, run on every supported platform
 |`tests/integration` |41 programs compiled by an OPDF-capable FPC (`-gO`), Linux x86_64
 |`tests/dap-integration` |`pdr-dap` over the Debug Adapter Protocol
 |`tests/macos-adapter` |the macOS Mach adapter
@@ -119,14 +119,17 @@ It currently supports:
 * Hardware watchpoints (x86_64 debug registers DR0-DR3, AArch64 watchpoint registers)
 * Break on exception raise with class name and message display, for Blaise and FPC programs
 * A stop where a Blaise program ends with a runtime error, reported as `Runtime error <code>: <message>` with its source location
-* Thread-local variables
+* Fibre-local `threadvar`s of Blaise programs (location kind 6, resolved through the runtime's fibre table), on Linux x86_64 and macOS arm64
+* Fibres (Blaise `Async.Fibers`) with a fibre table: call stacks of parked fibres, stepping over a call that parks a fibre follows that fibre across OS threads, and a `[WARN]` when a watchpoint lies in a fibre's slot block
+* DAP server: threads listed by fibre (`threadCap` launch argument), stack, scopes and variables by fibre, and the `pdrFibres` request; details and what is not verified are in `docs/progress.adoc`
 * Method call injection for getter property evaluation (x86_64 SysV ABI, register save/restore, INT3 sentinel, red zone handling, managed return types)
 
 Stopping on a Blaise raise or runtime error needs a program built by a Blaise compiler that names those hooks in OPDF: Blaise v0.16.2 or later.
 
 === Known Limitations
 
-* Windows is not supported yet.  PDR reads PE/COFF, and a Windows debug-API adapter exists, but it has never been run.
+* Windows is not supported yet.  PDR does not read PE/COFF yet, and a Windows debug-API adapter exists, but it has never been run.
+* Fibre support is not verified on FreeBSD or Windows, and on macOS a watchpoint covers only the main thread.  See `docs/progress.adoc`.
 * Stack unwinding relies on RBP frame pointer chains, which breaks with optimised RTL compiled without frame pointers.
 * Variant records, Variant type, and generics are not yet covered.
 

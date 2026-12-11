@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <name>opdf-adapter-tests</name>
+  <author>Graeme Geldenhuys</author>
+  <license>BSD-3-Clause</license>
+  <description>Unit tests for the OPDF reader adapter: the fibre-local variable and the table locator, with the load slide, from OPDF files written by TOPDFWriter</description>
+
+  <build>
+    <packaging>application</packaging>
+    <mainSource>test_opdf_adapter.pas</mainSource>
+    <executableName>test_opdf_adapter</executableName>
+  </build>
+
+  <moduleDependencies>
+    <module>../../pdr-core</module>
+    <module>../../pdr-adapters</module>
+    <module>../../opdf-lib</module>
+  </moduleDependencies>
+</project>

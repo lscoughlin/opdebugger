@@ -7,7 +7,9 @@
 
   Wires the platform process controller, the OPDF reader and the
   architecture adapter to a TDebuggerEngine (as pdr-cli does) and maps
-  IDebugBackend onto it.
+  IDebugBackend onto it.  The fibre table is the engine's reader, so the
+  DAP side and the engine share one table reader; fibre selection and the
+  stop thread come from the engine too.
 }
 unit dap_engine_backend;
 
@@ -15,8 +17,8 @@ interface
 
 uses
   Classes, SysUtils,
-  pdr_ports, pdr_engine, pdr_platform, pdr_arch_adapters, pdr_opdf_adapter,
-  dap_backend;
+  pdr_ports, pdr_engine, pdr_platform, pdr_arch_adapters,
+  pdr_opdf_adapter, dap_backend;
 
 type
   TEngineBackend = class(IDebugBackend)
@@ -50,6 +52,10 @@ type
     procedure Terminate;
     procedure Pause;
     procedure SetCatchExceptions(ACatch: Boolean);
+    function FibreTable: IFibreTable;
+    function SelectFibre(AId: UInt64): Boolean;
+    function SelectedFibreId: UInt64;
+    function StopThreadId: UInt64;
   end;
 
 implementation
@@ -183,6 +189,7 @@ begin
     SetRunning(False);
   end;
   Result := StopAfter(Ok, True);
+  Result.StepMessage := FEngine.FibreStepMessage;
 end;
 
 function TEngineBackend.StepIn: TStopInfo;
@@ -196,6 +203,7 @@ begin
     SetRunning(False);
   end;
   Result := StopAfter(Ok, True);
+  Result.StepMessage := FEngine.FibreStepMessage;
 end;
 
 function TEngineBackend.StepOut: TStopInfo;
@@ -209,6 +217,7 @@ begin
     SetRunning(False);
   end;
   Result := StopAfter(Ok, True);
+  Result.StepMessage := FEngine.FibreStepMessage;
 end;
 
 function TEngineBackend.Frames: TStackFrameArray;
@@ -247,6 +256,38 @@ begin
   FLock.Enter();
   FRunning := ARunning;
   FLock.Leave();
+  { Every run or stop changes the fibre table, so cached reads are dropped.
+    The engine's reader is the only one; it also drops its reads on resume. }
+  if (FEngine <> nil) and (FEngine.FibreTable() <> nil) then
+    FEngine.FibreTable().Invalidate();
+end;
+
+function TEngineBackend.FibreTable: IFibreTable;
+begin
+  Result := nil;
+  if FEngine <> nil then
+    Result := FEngine.FibreTable();
+end;
+
+function TEngineBackend.SelectFibre(AId: UInt64): Boolean;
+begin
+  Result := False;
+  if (FEngine <> nil) and (FEngine.State = dsPaused) then
+    Result := FEngine.SelectFibre(AId);
+end;
+
+function TEngineBackend.SelectedFibreId: UInt64;
+begin
+  Result := 0;
+  if FEngine <> nil then
+    Result := FEngine.SelectedFibreId;
+end;
+
+function TEngineBackend.StopThreadId: UInt64;
+begin
+  Result := 0;
+  if FEngine <> nil then
+    Result := FEngine.StopThreadId();
 end;
 
 procedure TEngineBackend.Pause;

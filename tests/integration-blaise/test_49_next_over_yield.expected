@@ -1,0 +1,10 @@
+Me = 1
+Trace = 1
+Stepped to line: test_49_next_over_yield.pas:21
+Me = 1
+Trace = 2
+Stepped to line: test_49_next_over_yield.pas:22
+Stepped to line: test_49_next_over_yield.pas:23
+Me = 1
+Trace = 8
+Trace = 14

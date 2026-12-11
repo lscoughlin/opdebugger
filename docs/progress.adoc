@@ -1,7 +1,7 @@
 = OPDF Project Progress Tracker
 :toc: left
 :toclevels: 3
-:date: 2026-02-20
+:date: 2026-12-08
 
 == Overview
 
@@ -12,6 +12,78 @@ project, covering both the standalone debugger toolchain and the FPC compiler in
 **FPC Branch**: `feature/opdf-support` in `/data/devel/fpc-3.3.1/src`
 
 ---
+
+== Fibres and Fibre-Local Variables
+
+Status of the fibre work: Blaise `Async.Fibers` programs, their `threadvar`s and the
+debugger support for them.  It is merged on the opdebugger `concurrency` branch.  The
+format is in `opdf-specification.adoc` (records 26 and 27, location kind 6); the design
+decisions are in `design-decisions.adoc`.
+
+=== Implemented
+
+* *OPDF records.* `opdf-lib` reads and writes `recGlobalVarEx` (26, 8-byte `LocationData`)
+  and `recFibreTable` (27, the four-address table locator, `LocatorVersion` 1).  The format
+  version stays at 2.
+* *Adapter.* The OPDF reader loads the first locator whose version it knows and applies the
+  load slide to its addresses and to each kind 6 `LocationData`.
+* *Fibre table reader.* `TFibreTableReader` (`pdr_fibres.pas`, behind the `IFibreTable` port)
+  reads the fibre table and the per-thread table through memory reads only.  Reads are lazy,
+  cached until the next resume or step, and never raise.
+* *Fibre-local variables (kind 6).* One resolver in the type system gives
+  `SlotBlock + (LocationData - TlsTemplateAddr)` for the selected fibre, or for the context the
+  table lists for the stop thread.  With no table, no template address or no context the value
+  reads `<no fibre context>`.
+* *Break on raise.* `EFiberCancelled` is skipped unless `catchcancel` is set; ordinary
+  exceptions still stop.
+* *Parked-fibre call stacks.* `SelectFibre` walks a fibre's stack from its saved registers,
+  stops at `FiberTrampoline`, at a zero return address and at the bounds of its stack.  A
+  running fibre can be selected only on the stop thread.
+* *Stepping.* `next`, `finish` and the run-to-breakpoint part of `step` follow the fibre across
+  OS threads when the call parks it.  When the fibre finishes, fails or is cancelled the step
+  ends at the current stop and `FibreStepMessage` says so.
+* *Watchpoints.* Setting a watchpoint in a fibre's slot block prints a `[WARN]` line: a hardware
+  watchpoint is armed per OS thread and may not follow a migrating fibre.  The coverage each
+  adapter gives is in `design-decisions.adoc`.
+* *DAP.* `threads` lists running fibres, OS threads that run no fibre, and parked fibres up to
+  the `threadCap` launch argument (default 100), with an id-0 summary entry when fibres are left
+  out.  `stopped` carries the stop thread's fibre id.  `stackTrace`, `scopes` and `variables`
+  take a thread's fibre.  The custom request `pdrFibres` lists fibres by state (`state`,
+  `offset`, `limit`).  A step that ends because its fibre finished sends the message as a
+  `console` output event before the `stopped` event.
+* *Integration programs.* `tests/integration-blaise` programs 48 (fibre-local `threadvar` in two
+  fibres), 49 (`next` over `FiberYield`) and 50 (cancellation and `catchcancel`), and three DAP
+  sessions in `tests/dap-integration` (`dap_parked_fibre`, `dap_http_fibres`,
+  `dap_foreign_thread`, driven by `dap_fibres_test.py`).  Program 47 covers the cancel filter.
+
+=== Verified
+
+* Gate run at the E12 merge (`64af9be`), on macOS arm64 and on Linux x86-64 (ptrace, a real
+  x86-64 kernel, rzbox): `tests/integration-blaise` 44/44 (programs 48 to 50 included); the
+  opdebugger unit modules `test_dap` 137, `test_fibre_table` 193, `opdf_reader` 204 and
+  `opdf_adapter` 21, all passing; the three `tests/dap-integration` sessions 14/14, 9/9 and 7/7,
+  plus 87 fibre checks.
+
+=== Not verified
+
+* FreeBSD ptrace adapter: `GetStopThreadId` returns 0, so a running fibre cannot be selected and
+  a step cannot follow a fibre across threads.  The fibre features are not run on FreeBSD.
+* Windows debug-API adapter: never run.  Its `GetTLSBase` and `GetStopThreadId` return 0.
+  pdr does not read PE/COFF, so kind 6 on PE has no pdr test.  A Windows Server 2022 guest
+  checked the PE kind 6 records at run time with the compiler-side `opdf-check` script; that
+  is not a pdr run.
+* Mach-O x86-64: the x86-64 path of the macOS adapter is untested, as before.
+* macOS watchpoints cover the main thread only.  A fibre that runs on another OS thread does not
+  trigger a watch set on it.
+* Linux running fibres on a thread other than the stop thread cannot be selected: the process
+  port exposes the registers of the stop thread only.
+
+=== Known flakiness
+
+* Before the E12 merge, a loaded macOS soak (150 runs) failed `test_20_conditional_break` 2
+  times, `test_36` 11 times and `test_42` 22 times: a macOS single-step was sometimes not armed
+  under load.  E12 (`64af9be`) guards the breakpoints and ignores an unrequested single-step
+  stop.  After it, 0 failures in 150 and in 250 loaded runs.
 
 == Completed Work
 
