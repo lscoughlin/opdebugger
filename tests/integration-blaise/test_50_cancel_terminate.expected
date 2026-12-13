@@ -3,5 +3,5 @@ Exception: EKaboom — 'boom'
 [CALLSTACK]
 #1 Killer at test_50_cancel_terminate.pas:50
 Exception: EFiberCancelled — 'fiber cancelled'
-  raised at async.fibers.pas:1392
+  raised at async.fibers.pas:N
 #2  SleeperB at test_50_cancel_terminate.pas:38

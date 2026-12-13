@@ -65,6 +65,7 @@ filter_output() {
     sed -E 's/\(\$[0-9A-Fa-f]+\)/(<ptr>)/' | \
     grep -E '^(([A-Za-z(][A-Za-z0-9_.]+(\[[0-9]+\])? = |[-A-Za-z(][A-Za-z0-9_.]+[A-Za-z0-9_. +*/()<>-]*= (-?[0-9]|True|False|nil|'"'"'|\$))|(\[INFO\] )?[Ss]tepped to line:|(\[INFO\] )?[Rr]eturned to:|\[CALLSTACK\]|#[0-9]+ |Exception: [A-Za-z]+ —|Runtime error [0-9]+: |  (raised )?at [A-Za-z0-9_./-]+:[0-9]+$|(=>|  ) +[0-9]+($|  ))' | \
     grep -v '<unknown>' | \
+    sed -E 's/((async|runtime)\.[A-Za-z0-9_.]*\.pas|classes\.pas):[0-9]+$/\1:N/' | \
     sed 's/^\[INFO\] //' || true
 }
 
