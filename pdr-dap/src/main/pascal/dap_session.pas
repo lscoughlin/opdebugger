@@ -631,7 +631,7 @@ begin
   Offset := JInt(A, 'offset', 0);
   if Offset < 0 then
     Offset := 0;
-  Limit := JInt(A, 'limit', DefaultThreadCap);
+  Limit := JInt(A, 'limit', FThreadCap);
   if Limit < 1 then
     Limit := 1;
   if Limit > MaxFibrePage then
