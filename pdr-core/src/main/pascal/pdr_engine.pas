@@ -39,8 +39,8 @@
   adapter decides which OS threads carry the debug registers).  When the
   watched bytes lie in the slot block of a live fibre in the table
   (WatchInFibreSlotBlock), SetWatch prints a warning once for that watchpoint
-  (WatchWarning): the watch covers the original OS thread only and does not
-  follow the fibre when it migrates.  Nothing changes without a table.
+  (WatchWarning): the watch covers only the OS threads it was armed on and
+  does not follow the fibre when it migrates.  Nothing changes without a table.
 }
 unit pdr_engine;
 
@@ -2658,9 +2658,10 @@ begin
   WriteLn(StdErr, '[INFO] Watchpoint set on ', VarName, ' at $', IntToHex(Addr, 16), ' (slot ', Slot, ')');
   if WatchInFibreSlotBlock(Addr, WatchSize, FibreEntry) then
   begin
-    FWatchWarning := '[WARN] Watchpoint on ' + VarName + ' is in the slot block of fibre ' +
-      IntToStr(Int64(FibreEntry.Id)) + ': it covers the original OS thread only and does ' +
-      'not follow the fibre when it migrates to another thread';
+    FWatchWarning := '[WARN] Watchpoint on ' + VarName + ': this address lies in a fibre-local ' +
+      'slot block (fibre ' + IntToStr(Int64(FibreEntry.Id)) + '); a hardware watchpoint is armed ' +
+      'per OS thread, so it watches only the threads it was armed on and does not follow the ' +
+      'fibre if it migrates to another thread';
     WriteLn(StdErr, FWatchWarning);
   end;
   Result := True;
