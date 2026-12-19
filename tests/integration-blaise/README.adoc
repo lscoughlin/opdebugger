@@ -88,8 +88,8 @@ ends a sleeping fibre through `IThread.Terminate`; the runtime raises
 ordinary `EKaboom`.  After `catchcancel` the cancellation of the second sleeper
 stops inside `FiberSleep`.  The second stop names the runtime's raise
 (`async.fibers.pas`, in `ObserveCancel`), so its line number in the expected
-file moves when that unit changes above `ObserveCancel`; the frame shown is the
-program's own `SleeperB`.
+file moves when that unit changes above `ObserveCancel`; frame 3 selects the program's
+`SleeperB` below the raise hook, `ObserveCancel`, and `FiberSleep`.
 
 The fibre-selecting requests of the adapter (`threads`, `stackTrace` of a
 parked fibre, `pdrFibres`) have no command-line equivalent, so the parked-fibre,

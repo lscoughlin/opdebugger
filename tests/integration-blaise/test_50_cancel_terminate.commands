@@ -3,6 +3,6 @@ continue
 callstack 2
 catchcancel
 continue
-frame 2
+frame 3
 continue
 quit
