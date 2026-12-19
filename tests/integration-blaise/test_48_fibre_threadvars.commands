@@ -1,0 +1,17 @@
+run
+break test_48_fibre_threadvars.pas:22
+break test_48_fibre_threadvars.pas:31
+continue
+print Counter
+print Me
+next
+print Counter
+continue
+print Counter
+print Me
+next
+print Counter
+continue
+print Counter
+continue
+quit

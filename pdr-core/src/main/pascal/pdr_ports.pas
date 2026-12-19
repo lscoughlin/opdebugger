@@ -229,7 +229,7 @@ type
     TypeID: TTypeID;
     Address: UInt64;
     LocationExpr: Byte;      // For stack-based: 0=global, 1=RBP-relative, 5=open-array
-    LocationData: Int32;   // For stack-based: RBP offset
+    LocationData: Int64;   // For stack-based: RBP offset.  For LocationExpr 6 (fibre-local): the slid link-time address in the TLS template (see FindFibreTableLocator)
     CompanionData: Int32;  // Open-array (LocationExpr=5): companion _high slot RBP offset
     CompanionAddr: UInt64;    // Open-array: resolved absolute address of the _high slot
     IsParameter: Boolean;    // A routine's parameter (a local of its scope otherwise)
@@ -326,6 +326,58 @@ type
   TFunctionInfoArray = array of TFunctionInfo;
 
   {===================================================================}
+  { FIBRE TABLE PORT TYPES                                            }
+  {===================================================================}
+
+  { The table locator: the four addresses the OPDF recFibreTable record
+    carries (OPDF specification, "Table Locator"; Blaise runtime ABI,
+    "Exported symbols and the locator").  An address is 0 when the program
+    does not have the thing.  FindFibreTableLocator returns the addresses
+    as the debugger must read them (load slide applied); the fibre table
+    reader (IFibreTable.Attach) uses them as given. }
+  TFibreTableLocator = record
+    LocatorVersion: Byte;
+    FibreTableAddr: UInt64;
+    ThreadTableAddr: UInt64;
+    SwitchRoutineAddr: UInt64;
+    TlsTemplateAddr: UInt64;
+  end;
+
+  { Why a fibre table reader has, or has not, a usable table }
+  TFibreTableStatus = (
+    ftsNotAttached,        { Attach was not called, or the locator was empty }
+    ftsOk,                 { header read and its version is known }
+    ftsNoTable,            { memory unreadable, or the magic is wrong }
+    ftsUnsupportedVersion  { magic is right, version is not one this reader knows }
+  );
+
+  { One fibre table entry (runtime ABI, "Fibre table entry, version 1").
+    Index is the entry's position in the table.  State 0 (Free) or Id 0
+    marks an unused entry.  The saved-register fields are valid only when
+    SavedValid is True (parked state and an even Gen). }
+  TFibreEntry = record
+    Index: Int;
+    Gen: UInt64;
+    Id: UInt64;
+    State: UInt32;
+    Flags: UInt32;
+    SavedSP: UInt64;
+    SavedPC: UInt64;
+    SavedFP: UInt64;
+    CurOsThread: UInt64;
+    LastOsThread: UInt64;
+    SwitchCount: UInt64;
+    SlotBlock: UInt64;
+    SlotSize: Int64;
+    BoundOsThread: UInt64;
+    StackBase: UInt64;
+    StackSize: Int64;
+    NameAddr: UInt64;
+    Context: UInt64;
+    SavedValid: Boolean;
+  end;
+
+  {===================================================================}
   { SECONDARY PORTS - Adapters implement these interfaces            }
   {===================================================================}
 
@@ -413,6 +465,13 @@ type
       Used to resolve threadvar locations (LocationExpr = 4).
       Returns 0 if TLS is not available or on error. }
     function GetTLSBase: UInt64;
+
+    { The OS thread id of the thread the process is stopped in (the thread
+      GetRegisters describes), in the numbering the runtime's per-thread
+      table uses (Blaise runtime ABI, per-thread table: OsThreadId).  The
+      engine uses it to find the fibre that thread runs.  Returns 0 when the
+      adapter cannot tell, which means "unknown": no fibre is then assumed. }
+    function GetStopThreadId: UInt64;
   end;
 
   { Debug Info Reader Port - Format-specific debug info reading }
@@ -496,6 +555,76 @@ type
       gracefully.  The returned address already has the ASLR slide applied. }
     function FindRuntimeHelper(Kind: TRuntimeHelperKind;
       out Address: UInt64): Boolean;
+
+    { Find the table locator (the OPDF recFibreTable record): the addresses
+      of the fibre table, the per-thread table, the context-switch routine
+      and the TLS template start.  Returns False when the program has no
+      locator (an older binary, a binary built by FPC, or a program that
+      links neither fibres nor an application threadvar); callers degrade
+      to "no fibre information".  Every address, TlsTemplateAddr included,
+      has the ASLR slide applied.  A kind 6 variable's LocationData gets the
+      same slide, so (LocationData - TlsTemplateAddr) is slide-independent;
+      callers must use only that difference, never either absolute value. }
+    function FindFibreTableLocator(out Locator: TFibreTableLocator): Boolean;
+  end;
+
+  { Fibre Table Port - reads the runtime-published fibre table and
+    per-thread table of a stopped debuggee with ordinary memory reads.
+    The implementation is TFibreTableReader (pdr_fibres.pas).
+
+    Slide rule: the locator's addresses are runtime (slid) addresses; the
+    reader reads them as given.  TlsTemplateAddr is never used by the reader.
+
+    Contract: no method raises.  A missing table, an unknown table version,
+    an unreadable address or an out-of-range index gives an empty result
+    (False, 0 or an empty string).  Results are cached until Invalidate;
+    the engine calls Invalidate on every resume of the debuggee. }
+  IFibreTable = interface
+    { Take the table addresses from the locator and forget everything read so
+      far.  Nothing is read from the debuggee until the first query. }
+    procedure Attach(AMemory: IProcessController; const ALocator: TFibreTableLocator);
+
+    { Drop every cached read; the next query reads the debuggee again }
+    procedure Invalidate;
+
+    { What the reader found; ftsOk when the other methods can return data }
+    function Status: TFibreTableStatus;
+
+    { "", "no fibre table" or "fibre table version N is not supported" }
+    function StatusText: String;
+
+    { The fibre table's own Version field; 0 unless Status is ftsOk or
+      ftsUnsupportedVersion }
+    function Version: UInt32;
+
+    { Entries 0 .. FibreCount - 1 may be in use (the table's high-water mark,
+      capped by its capacity); free entries are included.  0 without a table. }
+    function FibreCount: Int;
+
+    { Read entry Index (lazy, cached).  False when out of range or unreadable. }
+    function GetFibre(Index: Int; out Entry: TFibreEntry): Boolean;
+
+    { Find the in-use entry with this Id (fibre ids are never reused) }
+    function EntryByID(Id: UInt64; out Entry: TFibreEntry): Boolean;
+
+    { The slot context active on OS thread Tid, from the per-thread table.
+      0 when the thread has no entry or no active context. }
+    function CurrentContextOfThread(Tid: UInt64): UInt64;
+
+    { The in-use entries of the per-thread table, numbered 0 .. ThreadCount - 1
+      in table order (lazy, cached).  ThreadEntry gives the entry's OS thread
+      id and its active slot context, 0 when the thread runs no fibre.  False
+      when Index is out of range.  ThreadCount is 0 without a table. }
+    function ThreadCount: Int;
+    function ThreadEntry(Index: Int; out OsThread, ActiveContext: UInt64): Boolean;
+
+    { The start of the slot block of a slot context (the context header's
+      SlotBlock field).  0 when Context is 0 or unreadable.  The kind 6
+      address is SlotBlockBase(context) + (LocationData - TlsTemplateAddr). }
+    function SlotBlockBase(Context: UInt64): UInt64;
+
+    { The fibre's name (zero-terminated UTF-8 at NameAddr); '' if none }
+    function FibreName(const Entry: TFibreEntry): String;
   end;
 
   { Architecture Adapter Port - what the registers and the stack mean on one

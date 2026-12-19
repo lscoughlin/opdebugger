@@ -801,18 +801,22 @@ navigation in a future GUI.
 Recommendation: start with Approach A (demangling only). It solves the display
 problem without format changes.
 
-=== ✅ Thread-Local Variable Support
+=== Thread-Local Variable Support (partly done)
 
-**Priority: Low** +
-**Effort: Small (2-3 days)**
+**Priority: Low**
 
-When Blaise gains threading, thread-local variables (`threadvar`) need a
-location expression that uses the thread-local storage (TLS) base address
-rather than a fixed global address.
+Status. Fibre-local `threadvar`s are done. Blaise writes each one as `recGlobalVarEx`
+with location kind 6, and pdr resolves it through the fibre table (`progress.adoc`,
+"Fibres and Fibre-Local Variables"; `opdf-specification.adoc`, location kind 6). A
+`[NativeTLS]` `threadvar` keeps its `recGlobalVar` record on x86-64; on arm64 Mach-O it has
+no debugger location. Before the fibre work, Blaise emitted no `threadvar` location at all.
 
-Add `LocationExpr = 4` for TLS variables. The debugger reads the TLS base
-from the appropriate platform mechanism (`fs` segment on Linux x86_64,
-`__tls_get_addr`, etc.).
+The design that replaced the earlier plan is kind 6, not kind 4. The Blaise emitter writes no
+`LocationExpr = 4`, although pdr still reads that kind. pdr's `GetTLSBase` reads `fs_base`
+on Linux and FreeBSD x86_64 and returns 0 on macOS and Windows.
+
+Open. A debugger location for `[NativeTLS]` variables on arm64 Mach-O. A thread-base read for
+macOS and Windows, if a producer ever emits kind 4 there.
 
 === Register-Allocated Variables
 

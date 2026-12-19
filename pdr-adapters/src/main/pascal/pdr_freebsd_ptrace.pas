@@ -93,6 +93,7 @@ type
     function SendInterrupt: Boolean;
     function GetLoadBase(const BinaryPath: String): UInt64;
     function GetTLSBase: UInt64;
+    function GetStopThreadId: UInt64;
 
     property PID: Int read FPID;
     property IsAttached: Boolean read FAttached;
@@ -1819,6 +1820,13 @@ begin
   Result := 0;
 end;
 {$ENDIF}
+
+{ Unknown: this adapter traces by process id only and does not learn the
+  stopped thread's LWP id. }
+function TFreeBSDPtraceAdapter.GetStopThreadId: UInt64;
+begin
+  Result := 0;
+end;
 
 {$ENDIF} { FREEBSD }
 

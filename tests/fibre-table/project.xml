@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <name>fibre-table-tests</name>
+  <author>Graeme Geldenhuys</author>
+  <license>BSD-3-Clause</license>
+  <description>Unit tests for the fibre table reader (TFibreTableReader) against a fake table in the real layout</description>
+
+  <build>
+    <packaging>application</packaging>
+    <mainSource>test_fibre_table.pas</mainSource>
+    <executableName>test_fibre_table</executableName>
+  </build>
+
+  <moduleDependencies>
+    <module>../../pdr-core</module>
+    <module>../../opdf-lib</module>
+  </moduleDependencies>
+</project>

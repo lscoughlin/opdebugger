@@ -684,6 +684,80 @@ The `ResolveTypeCollision` safety net allocates a synthetic TypeID from the `$80
 * The debugger's deduplication logic is greatly simplified: same TypeID + same name = skip (common case); same TypeID + different name = hash collision (allocate synthetic ID).
 * No OPDF version bump required — the format is pre-release and all binaries are recompiled.
 
+== Break on Raise and Fibre Cancellation
+
+=== Decision: Skip EFiberCancelled by Default
+
+A fibre that is cancelled unwinds by raising `EFiberCancelled` (from `async.fibers`) at its suspension point, so cleanup runs. That raise is normal control flow, not a fault, so `CatchExceptions` (the `catch` / `nocatch` commands) does not stop on it by default. A raise of `EFiberCancelled` or of any descendant is ignored while `BreakOnFiberCancel` is False. Ordinary exceptions still stop.
+
+The check reads the raised object's class name and walks its typeinfo parent chain, the same layout `HandleBlaiseRaise` uses for the `Exception` test. It applies to Blaise programs only (the `_Raise` hook). The `catchcancel` and `nocatchcancel` commands turn the setting on and off; the setting does not change `catch` / `nocatch`.
+
+**Trade-offs**:
+
+* Turning `catchcancel` on stops at every cancellation, including the ones a program handles on purpose. Use it when the cancellation itself is the bug being chased.
+
+== Call Stack of a Fibre
+
+=== Decision: Walk From a Register Set; Select a Fibre
+
+The engine's stack walk takes its starting registers as a parameter (`GetStackFramesFrom`, `GetCallStackFrom`). `GetStackFrames` and `GetCallStack` pass the stopped thread's registers, so their output for a program without a selected fibre is what it was before. `SelectFibre(Id)` points `GetStackFrames`, `GetCallStack`, the frame list used by `frame`, `up` and `down`, and variable evaluation at a fibre of the runtime's fibre table, by the table's fibre id. `SelectFibre(0)` returns to the stopped thread. A resume or a single step ends any selection, because the saved registers are stale after the program runs.
+
+* A *parked* fibre (ready, sleeping, blocked or switched, with an even generation count) takes its registers from its table entry: the saved PC, the saved frame pointer, and the saved SP plus the size of the context-switch frame (56 bytes on x86-64, 160 on arm64), which is the stack pointer once the switch routine has returned into its caller. The walk never starts inside the switch routine, so no unwind data for it is needed.
+* A *running* fibre uses the registers of the stopped thread, and only when the table says that thread runs it. The process controller port exposes the registers of the stop thread alone, so selecting a fibre that runs on another OS thread fails.
+* The walk of a selected fibre stops at the entry trampoline (the function named `FiberTrampoline`, matched by its unqualified name), after listing it as the last frame; at a zero return address; and when a frame record would leave the stack range the table entry gives (`StackBase` to `StackBase + StackSize`), so a damaged chain cannot read another fibre's stack. A fibre that has never run shows one frame, the trampoline. The walk of the stopped thread without a selection is unchanged and does not apply these stops.
+* Frame 0 of a parked fibre's stack is the selected frame after `SelectFibre`; locals are read relative to the saved frame pointer.
+
+=== Decision: Fibre-Local Variables Through the Engine
+
+At start-up the engine reads the table locator from the debug-info reader and builds a `TFibreTableReader` over the process controller; the reader is invalidated on every resume and single step. The type system gets the reader, the locator's TLS template address, the selected fibre and the stop thread's OS thread id, so a fibre-local variable (`LocationExpr = 6`) resolves to the slot block of the selected fibre, or of the context the table lists for the stop thread. The engine's own address computations (the watchpoint, array-slice and `set` paths) have a kind 6 branch beside each kind 4 branch; they repeat the type system's rule (slot block base plus `LocationData - TlsTemplateAddr`) because the type system's resolver is private to that unit. With no table, no template address or no context the address is 0 and the value text is `<no fibre context>`.
+
+The stop thread's id comes from a new port method, `IProcessController.GetStopThreadId`. The Linux adapter returns the kernel thread id of the thread it traces, the macOS adapter the 64-bit thread id of its current thread port (`THREAD_IDENTIFIER_INFO`, the value `pthread_threadid_np` gives). The FreeBSD and Windows adapters return 0, meaning unknown: the engine then assumes no context for the stopped thread, a parked fibre can still be selected, and a running fibre cannot. Whether the id the runtime publishes in its per-thread table equals each adapter's id is checked by the runtime-ABI document and has not been verified on every platform here.
+
+**Trade-offs**:
+
+* Selecting a running fibre on a thread other than the stop thread would need a port to read another thread's registers; that is left out so the port gains one method only.
+* The Windows and FreeBSD adapters cannot take part in running-fibre selection until they report their stop thread.
+
+=== Decision: A Step Over a Parking Call Follows the Fibre
+
+A call that parks the fibre (a wait, a yield) can resume it on a different OS thread. Single-step state belongs to one OS thread, so `next`, `finish` and the step over a call without debug information (inside `step`) must not depend on the thread. These steps already run the process on to temporary breakpoints with every thread resumed (`StepLine` plants one on each later line of the function, `StepOut` and `RunToReturn` one on the return address). With a fibre table they now follow the fibre that started the step:
+
+* At the start the engine records the fibre running on the stop thread (`RunningFibreId`: the table entry whose context is the thread's active context in the per-thread table). A program without a table locator, or a stop thread the table does not list, records no fibre and the step behaves exactly as it did before.
+* `ResumeForFibreStep` resumes all threads. When the stop is at one of the step's own breakpoints (not at a user breakpoint, not any other event) and the stop thread runs another fibre, the stop is skipped silently, the breakpoints stay armed and the process resumes. When the stop thread runs the recorded fibre, whichever OS thread that is, the step ends there. The stack pointer check of `RunToReturn` (a deeper activation of the same routine) still applies; a fibre keeps its stack when it moves between threads, so the check stays valid.
+* A fibre is cancelled by an `EFiberCancelled` raise at its suspension point, which reaches pdr's raise hook first. While a step follows a fibre (and `catchcancel` is off), a cancellation raise on the thread that runs the followed fibre ends the step with the message below; one raised in another fibre is skipped silently, as `continue` skips it. Any other raise ends the step as it did before.
+* When the step cannot complete the engine says so and stops: at each skipped stop, and at any other stop that ends the step (a user breakpoint, a pause), it reads the fibre's table entry. If the fibre is gone from the table or its state is done, failed or cancelled, the step ends at the current stop, removes its breakpoints, prints a message naming the fibre (also available as `FibreStepMessage`) and the process stays paused. A fibre that exits with no stop of any kind is noticed only when the process exits (the usual terminated message).
+* The DAP session does not scrape the console: the step's stop carries the message (`StopInfo.StepMessage`, set from `FibreStepMessage` after each step), and the session sends it as an `output` event of category `console` before the `stopped` event (or the `exited` event), with the same text as the stopped event's `text`. Each stop carries its own message, so it is reported once. A stop with no message sends no output event and no text, as before.
+* Without a table locator, or on an adapter whose `GetStopThreadId` returns 0 (FreeBSD and Windows today), no fibre is recorded and every step keeps the per-thread behaviour it had.
+* The per-thread single-step path is `TDebuggerEngine.StepProcess`; `StepInto` uses it, and it is not used across a park. A later hardware watchpoint re-arm at a context switch can reuse it and `RunningFibreId`.
+
+**Trade-offs**:
+
+* A stop caused by something other than the step's own breakpoints (a user breakpoint in another fibre, an exception, a signal) ends the step as before; the user sees that stop, not a silent skip.
+* The fibre check costs one read of the per-thread table and a scan of the fibre table per stop at a step breakpoint; the table is read lazily and only while a step is waiting.
+* Single-stepping instruction by instruction (`step` into a routine that itself switches fibres) still follows the OS thread; only the run-to-breakpoint steps follow the fibre.
+
+=== Decision: A Watchpoint in a Fibre-Local Slot Warns That It Covers Only Its Threads
+
+A fibre-local variable (`LocationExpr = 6`) lives in its fibre's slot block, so a hardware watchpoint on it is set on an address like any other. Hardware watchpoints are armed per OS thread, and a fibre can resume on another thread, so the watch may not follow the fibre. The decision (D1, watchpoint migration) is that pdr says so rather than hiding it. The warning states only what holds on every adapter.
+
+* `SetWatch` arms through `ArmWatchOnThread`, the one engine function that calls `IProcessController.SetWatchpoint`. The arming itself is done by each platform adapter; the engine does not program debug registers.
+* When the watched bytes overlap the slot block of any live fibre in the table (`WatchInFibreSlotBlock`, which uses each entry's `SlotBlock` and `SlotSize`; free entries and entries without a block are skipped), `SetWatch` prints a `[WARN]` line once for that watchpoint and sets `WatchWarning`. The text says the address lies in a fibre-local slot block, and that a hardware watchpoint is armed per OS thread, so it watches only the threads it was armed on and does not follow the fibre if it migrates. The check is over every fibre, not only the selected one.
+* Without a table, or with a table that is not ok, nothing is checked and no memory is read. A watch elsewhere sets no warning.
+* Re-arming at each fibre switch is not implemented. When it is, it calls `ArmWatchOnThread`; the control block records the OS thread a fibre last ran on and a per-fibre switch count for that purpose (D1).
+
+Per adapter, as read in the adapter sources for this change (not run on hardware here):
+
+* Linux (`pdr_linux_ptrace`): `SetWatchpoint` writes the debug registers in every traced thread (`WriteDebugRegisterAll`), and a thread that is created later gets them in `SetupThread` when it first stops. So the watch covers every thread of the process, including threads started after it was armed, once they have stopped; a fibre that migrates keeps the watch.
+* macOS arm64 (`pdr_macos_mach`): `SetWatchpoint` writes the registers of the main thread only (`ApplyWatchpoints` on the main thread port). The watch covers the main thread only; a fibre running on another thread does not trigger it.
+* FreeBSD and Windows: not read for this change.
+
+The warning is true on both: each watch is confined to the threads it was armed on (on Linux, every thread the process has), so a re-arm at each switch, when it is added, is what would make a watch follow a fibre on macOS.
+
+**Trade-offs**:
+
+* The warning is printed when the watchpoint is set. A fibre that is created or migrates later does not produce a second warning.
+* The check reads the fibre table once per `SetWatch` and scans its entries; watchpoints are rare, so this is not on any hot path.
+
 == Platform Support Matrix
 
 [cols="1,1,1,2,1"]

@@ -136,6 +136,8 @@ begin
   WriteLn('  info watchpoints - List active watchpoints');
   WriteLn('  catch          - Enable break on exception raise (default: on)');
   WriteLn('  nocatch        - Disable break on exception raise');
+  WriteLn('  catchcancel    - Also break when EFiberCancelled is raised (default: off)');
+  WriteLn('  nocatchcancel  - Do not break on EFiberCancelled (default)');
   WriteLn('  return [value] - Force return from current function');
   WriteLn('  source <file>  - Execute commands from a script file');
   WriteLn('  verbose [on|off] - Enable/disable diagnostic output (default: off)');
@@ -173,7 +175,7 @@ begin
   else
     WriteLn('Exception: ', Exc.ClassName, ' — (no message)');
   if Exc.SourceFile <> '' then
-    WriteLn('  raised at ', Exc.SourceFile, ':', Exc.SourceLine)
+    WriteLn('  raised at ', ExtractFileName(Exc.SourceFile), ':', Exc.SourceLine)
   else if Exc.RaiseAddr <> 0 then
     WriteLn('  raised at $', IntToHex(Exc.RaiseAddr, 16));
 end;
@@ -1027,6 +1029,18 @@ begin
       begin
         FEngine.CatchExceptions := False;
         WriteLn(StdErr, '[INFO] Break on exception disabled');
+      end;
+
+    'catchcancel':
+      begin
+        FEngine.BreakOnFiberCancel := True;
+        WriteLn(StdErr, '[INFO] Break on EFiberCancelled enabled');
+      end;
+
+    'nocatchcancel':
+      begin
+        FEngine.BreakOnFiberCancel := False;
+        WriteLn(StdErr, '[INFO] Break on EFiberCancelled disabled');
       end;
 
     'verbose', 'v':

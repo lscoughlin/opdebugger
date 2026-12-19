@@ -8,7 +8,9 @@
   Builds OPDF headers in memory and checks that TOPDFReader accepts the
   format version it reads, and that it reports a header of another
   version by name (both the first header and a later unit's header)
-  instead of misreading the records that follow.
+  instead of misreading the records that follow.  It also writes the
+  recGlobalVarEx and recFibreTable records and reads them back, and checks
+  that a record number it does not know is skipped by its RecSize.
 }
 program test_opdf_reader;
 
@@ -203,6 +205,182 @@ begin
   end;
 end;
 
+{ A recGlobalVarEx with a fibre-local location round-trips through the writer
+  and the reader: the kind, the 8-byte LocationData and the name. }
+procedure TestGlobalVarExRoundTrip;
+var
+  S: TMemoryOutputStream;
+  W: TOPDFWriter;
+  R: TOPDFReader;
+  RH: TOPDFRecordHeader;
+  Def: TDefGlobalVarEx;
+  Name: String;
+  Ok: Boolean;
+begin
+  S := TMemoryOutputStream.Create();
+  try
+    W := TOPDFWriter.Create(S, archX86_64, 8);
+    try
+      W.WriteGlobalVarEx('tv_counter', 42, LOC_FIBRE_LOCAL, UInt64($0000000123456789));
+      W.WriteGlobalVarEx('plain', 7, 0, UInt64($FFFFFFFF80000000));
+      W.Finalize();
+    finally
+      W.Free();
+    end;
+    R := NewReader(S);
+    try
+      Check('GlobalVarEx: header read', R.ReadHeader(), R.Error);
+      Ok := R.ReadRecordHeader(RH);
+      Check('GlobalVarEx: record type 26', Ok and (RH.RecType = Ord(recGlobalVarEx)));
+      Check('GlobalVarEx: RecSize is fixed part plus name',
+        RH.RecSize = SizeOf(TDefGlobalVarEx) + Length('tv_counter'),
+        'got ' + IntToStr(RH.RecSize));
+      Ok := R.ReadGlobalVarEx(Def, Name);
+      Check('GlobalVarEx: read', Ok);
+      Check('GlobalVarEx: type id', Def.TypeID = 42, 'got ' + IntToStr(Def.TypeID));
+      Check('GlobalVarEx: location kind 6', Def.LocationExpr = LOC_FIBRE_LOCAL,
+        'got ' + IntToStr(Def.LocationExpr));
+      Check('GlobalVarEx: 8-byte location data', Def.LocationData = UInt64($0000000123456789),
+        'got ' + IntToStr(Def.LocationData));
+      Check('GlobalVarEx: name', Name = 'tv_counter', 'got ' + Name);
+      Check('GlobalVarEx: second record header',
+        R.ReadRecordHeader(RH) and (RH.RecType = Ord(recGlobalVarEx)));
+      Check('GlobalVarEx: second record read', R.ReadGlobalVarEx(Def, Name));
+      Check('GlobalVarEx: high-bit address is not truncated',
+        Def.LocationData = UInt64($FFFFFFFF80000000), 'got ' + IntToStr(Def.LocationData));
+      Check('GlobalVarEx: second name', Name = 'plain', 'got ' + Name);
+    finally
+      R.Free();
+    end;
+  finally
+    S.Free();
+  end;
+end;
+
+{ A recFibreTable round-trips with its four addresses and the locator version. }
+procedure TestFibreTableRoundTrip;
+var
+  S: TMemoryOutputStream;
+  W: TOPDFWriter;
+  R: TOPDFReader;
+  RH: TOPDFRecordHeader;
+  Def: TDefFibreTable;
+begin
+  S := TMemoryOutputStream.Create();
+  try
+    W := TOPDFWriter.Create(S, archX86_64, 8);
+    try
+      W.WriteFibreTable(UInt64($1000), UInt64($2000), UInt64($3000), UInt64($4000));
+      W.Finalize();
+    finally
+      W.Free();
+    end;
+    R := NewReader(S);
+    try
+      Check('FibreTable: header read', R.ReadHeader(), R.Error);
+      Check('FibreTable: record type 27',
+        R.ReadRecordHeader(RH) and (RH.RecType = Ord(recFibreTable)));
+      Check('FibreTable: RecSize is the fixed part', RH.RecSize = SizeOf(TDefFibreTable),
+        'got ' + IntToStr(RH.RecSize));
+      Check('FibreTable: read', R.ReadFibreTable(Def));
+      Check('FibreTable: locator version', Def.LocatorVersion = FIBRE_TABLE_LOCATOR_VERSION,
+        'got ' + IntToStr(Def.LocatorVersion));
+      Check('FibreTable: fibre table address', Def.FibreTableAddr = UInt64($1000));
+      Check('FibreTable: thread table address', Def.ThreadTableAddr = UInt64($2000));
+      Check('FibreTable: switch routine address', Def.SwitchRoutineAddr = UInt64($3000));
+      Check('FibreTable: TLS template address', Def.TlsTemplateAddr = UInt64($4000));
+    finally
+      R.Free();
+    end;
+  finally
+    S.Free();
+  end;
+end;
+
+{ A record number outside the defined range is skipped by RecSize, and the
+  record after it still reads. }
+procedure TestUnknownRecordIsSkipped;
+var
+  S: TMemoryOutputStream;
+  W: TOPDFWriter;
+  R: TOPDFReader;
+  RH: TOPDFRecordHeader;
+  Unknown: TOPDFRecordHeader;
+  Zero: Byte;
+  I: Int;
+  Def: TDefGlobalVarEx;
+  Name: String;
+begin
+  S := TMemoryOutputStream.Create();
+  try
+    W := TOPDFWriter.Create(S, archX86_64, 8);
+    try
+      W.WriteHeader();
+      Unknown.RecType := 200;
+      Unknown.RecSize := 6;
+      S.Write(@Unknown, SizeOf(Unknown));
+      Zero := 0;
+      for I := 1 to 6 do
+        S.Write(@Zero, 1);
+      W.WriteGlobalVarEx('after_unknown', 9, LOC_FIBRE_LOCAL, UInt64(64));
+      W.Finalize();
+    finally
+      W.Free();
+    end;
+    R := NewReader(S);
+    try
+      Check('unknown record: header read', R.ReadHeader(), R.Error);
+      Check('unknown record: first header read', R.ReadRecordHeader(RH));
+      Check('unknown record: number 200 is not a defined type', RH.RecType = 200);
+      R.SkipRecord(RH);
+      Check('unknown record: next header read', R.ReadRecordHeader(RH));
+      Check('unknown record: next record is GlobalVarEx',
+        RH.RecType = Ord(recGlobalVarEx), 'got ' + IntToStr(RH.RecType));
+      Check('unknown record: next record reads', R.ReadGlobalVarEx(Def, Name));
+      Check('unknown record: next name', Name = 'after_unknown', 'got ' + Name);
+      Check('unknown record: next location', Def.LocationData = UInt64(64));
+    finally
+      R.Free();
+    end;
+  finally
+    S.Free();
+  end;
+end;
+
+{ Version 2 is the version read; 3 is refused by name (format version stays at 2). }
+procedure TestVersionTwoAndThree;
+var
+  S: TMemoryOutputStream;
+  R: TOPDFReader;
+begin
+  Check('format version is 2', OPDF_VERSION = 2, 'got ' + IntToStr(OPDF_VERSION));
+  S := TMemoryOutputStream.Create();
+  try
+    WriteHeader(S, 2);
+    R := NewReader(S);
+    try
+      Check('version 2 header accepted', R.ReadHeader(), R.Error);
+    finally
+      R.Free();
+    end;
+  finally
+    S.Free();
+  end;
+  S := TMemoryOutputStream.Create();
+  try
+    WriteHeader(S, 3);
+    R := NewReader(S);
+    try
+      Check('version 3 header refused', not R.ReadHeader());
+      Check('version 3 reported by name', Pos('version 3', R.Error) >= 0, R.Error);
+    finally
+      R.Free();
+    end;
+  finally
+    S.Free();
+  end;
+end;
+
 { One demangler input against what the FPC build returned for it. }
 procedure CheckDemangle(const AInput: String; AMangled: Boolean;
   const ADemangled, ASymbol, AMixed, AGeneric: String);
@@ -263,6 +441,11 @@ begin
   CheckSize('TUnwindRule', SizeOf(TUnwindRule), 7);
   CheckSize('TDefUnwindInfo', SizeOf(TDefUnwindInfo), 18);
   CheckSize('TDefRuntimeHelper', SizeOf(TDefRuntimeHelper), 9);
+  CheckSize('TDefGlobalVarEx', SizeOf(TDefGlobalVarEx), 15);
+  CheckSize('TDefFibreTable', SizeOf(TDefFibreTable), 33);
+  Check('recGlobalVarEx = 26', Ord(recGlobalVarEx) = 26);
+  Check('recFibreTable = 27', Ord(recFibreTable) = 27);
+  Check('LOC_FIBRE_LOCAL = 6', LOC_FIBRE_LOCAL = 6);
 end;
 
 procedure TestDemangler;
@@ -302,6 +485,10 @@ begin
   TestNotOPDF();
   TestNextUnitHeader();
   TestNextUnitHeaderOfAnotherVersion();
+  TestVersionTwoAndThree();
+  TestGlobalVarExRoundTrip();
+  TestFibreTableRoundTrip();
+  TestUnknownRecordIsSkipped();
   TestDemangler();
   TestRecordSizes();
   WriteLn();

@@ -19,6 +19,12 @@
   Blaise macos-arm64 programs.  The x86_64/i386 implementation is still
   UNTESTED: it was written from Apple's Mach documentation and the XNU
   headers.
+
+  SINGLE STEP: PT_STEP is not reliable on a loaded Apple Silicon host.  The
+  kernel sometimes does not arm the step (the process then runs on freely)
+  or reports a second single-step stop at an unchanged PC.  RawStep guards
+  each step with BRKs on the possible next addresses (PlaceStepGuards) and
+  Resume ignores a single-step stop it did not ask for.
 }
 unit pdr_macos_mach;
 
@@ -102,9 +108,15 @@ type
     procedure SelectThread(Thread: UInt32; const Threads: TThreadPortArray);
     function MainThreadOnWatchpoint: Boolean;
     procedure SelectStoppedThread(Sig: Int);
+    FGuardAddr: array[0..2] of UInt64;
+    FGuardOrig: array[0..2] of UInt32;
+    FGuardCount: Int;
+    procedure PlaceStepGuards;
+    procedure RemoveStepGuards;
     function RawStep(out Status: Int32; Isolate: Boolean): Boolean;
     function StepOverBreakpointAtPC(out Stepped: Boolean; out Status: Int32): Boolean;
     function HandleTrap: Boolean;
+    function IsSpuriousStepStop: Boolean;
     procedure BalanceTaskSuspend;
     function TaskSuspendCount: Int;
     function DrainReporters(SignalToDeliver: Int32): Boolean;
@@ -143,6 +155,7 @@ type
     function SendInterrupt: Boolean;
     function GetLoadBase(const BinaryPath: String): UInt64;
     function GetTLSBase: UInt64;
+    function GetStopThreadId: UInt64;
 
     property PID: Int read FPID;
     property IsAttached: Boolean read FAttached;
@@ -1853,6 +1866,7 @@ const
 
   { ESR_EL1 exception classes (ESR >> 26) }
   ESR_EC_SOFTWARE_STEP_LOWER = $32;
+  ESR_EC_SOFTWARE_STEP_SAME  = $33;
   ESR_EC_WATCHPOINT_LOWER    = $34;
   ESR_EC_WATCHPOINT_SAME     = $35;
   ESR_EC_BRK                 = $3C;
@@ -2708,6 +2722,113 @@ begin
   end;
 end;
 
+{ A PT_STEP is not reliable under load: now and then the kernel does not
+  arm the single step, and the process runs on freely (a breakpoint step-over
+  would then lose the breakpoint and the program run to its end), or it
+  reports a second single-step stop without having run an instruction (see
+  Resume).  Guard the step: plant a BRK on every address the instruction can
+  go to next, so that if the step is missed the thread still stops where the
+  step would have left it.  A step that works stops before the guard runs.
+  Targets that cannot be worked out (pointer-authenticated branches) are left
+  unguarded. }
+procedure TMacOSMachAdapter.PlaceStepGuards;
+var
+  Regs: TRegisters;
+  Insn, Orig, Trap: UInt32;
+  Targets: array[0..2] of UInt64;
+  Count, I, J: Int;
+  Addr: UInt64;
+  Dup: Boolean;
+  OutSize: mach_vm_size_t;
+
+  function SignExtend(Value: Int64; Bits: Int): Int64;
+  begin
+    if (Value and (Int64(1) shl (Bits - 1))) <> 0 then
+      Result := Value - (Int64(1) shl Bits)
+    else
+      Result := Value;
+  end;
+begin
+  FGuardCount := 0;
+  if not GetRegisters(Regs) then
+    Exit;
+  if (mach_vm_read_overwrite(FTaskPort, Regs.PC, 4, UInt(@Insn), OutSize) <> KERN_SUCCESS) or
+     (OutSize <> 4) then
+    Exit;
+
+  Count := 0;
+  if (Insn shr 26) = $05 then                       { B }
+  begin
+    Targets[0] := Regs.PC + UInt64(SignExtend(Insn and $3FFFFFF, 26) * 4);
+    Count := 1;
+  end
+  else if (Insn shr 26) = $25 then                  { BL }
+  begin
+    Targets[0] := Regs.PC + UInt64(SignExtend(Insn and $3FFFFFF, 26) * 4);
+    Count := 1;
+  end
+  else if ((Insn and $FF000010) = $54000000) or     { B.cond }
+          ((Insn and $7E000000) = $34000000) then   { CBZ, CBNZ }
+  begin
+    Targets[0] := Regs.PC + UInt64(SignExtend((Insn shr 5) and $7FFFF, 19) * 4);
+    Targets[1] := Regs.PC + 4;
+    Count := 2;
+  end
+  else if (Insn and $7E000000) = $36000000 then    { TBZ, TBNZ }
+  begin
+    Targets[0] := Regs.PC + UInt64(SignExtend((Insn shr 5) and $3FFF, 14) * 4);
+    Targets[1] := Regs.PC + 4;
+    Count := 2;
+  end
+  else if ((Insn and $FFFFFC1F) = $D61F0000) or     { BR }
+          ((Insn and $FFFFFC1F) = $D63F0000) or     { BLR }
+          ((Insn and $FFFFFC1F) = $D65F0000) then   { RET }
+  begin
+    Targets[0] := Regs.R[(Insn shr 5) and 31];
+    Count := 1;
+  end
+  else
+  begin
+    Targets[0] := Regs.PC + 4;
+    Count := 1;
+  end;
+
+  Trap := BRK_INSN;
+  for I := 0 to Count - 1 do
+  begin
+    Addr := Targets[I];
+    if (Addr = Regs.PC) or ((Addr and 3) <> 0) then
+      Continue;
+    J := FindBreakpoint(Addr);
+    if (J >= 0) and FBreakpoints[J].Active then
+      Continue;   { a breakpoint there stops the thread anyway }
+    Dup := False;
+    for J := 0 to FGuardCount - 1 do
+      if FGuardAddr[J] = Addr then
+        Dup := True;
+    if Dup then
+      Continue;
+    if (mach_vm_read_overwrite(FTaskPort, Addr, 4, UInt(@Orig), OutSize) <> KERN_SUCCESS) or
+       (OutSize <> 4) then
+      Continue;
+    if not WriteMemory(Addr, 4, @Trap) then
+      Continue;
+    FGuardAddr[FGuardCount] := Addr;
+    FGuardOrig[FGuardCount] := Orig;
+    Inc(FGuardCount);
+  end;
+end;
+
+procedure TMacOSMachAdapter.RemoveStepGuards;
+var
+  I: Int;
+begin
+  if FAttached then
+    for I := 0 to FGuardCount - 1 do
+      WriteMemory(FGuardAddr[I], 4, @FGuardOrig[I]);
+  FGuardCount := 0;
+end;
+
 { One single step of the current thread.  Signals other than SIGTRAP that
   arrive first are passed through (benign) or left pending (serious).
 
@@ -2769,6 +2890,7 @@ begin
       StepBitSet := True;
     end;
 
+    PlaceStepGuards();
     while True do
     begin
       if OnMain then
@@ -2807,6 +2929,7 @@ begin
     ApplyWatchpoints(True);
     Result := True;
   finally
+    RemoveStepGuards();
     { Clear the step bit on every path, failed ones included, or the thread
       would stop after its next instruction once it runs again. }
     if StepBitSet and FAttached and ReadDebugState(FThreadPort, Debug) then
@@ -2912,6 +3035,16 @@ begin
   Result := HandleBreakpointHit();
 end;
 
+{ The stop is a software-step exception (not a watchpoint, not a BRK). }
+function TMacOSMachAdapter.IsSpuriousStepStop: Boolean;
+var
+  EC: UInt32;
+  FaultAddr: UInt64;
+begin
+  EC := GetExceptionClass(FaultAddr);
+  Result := (EC = ESR_EC_SOFTWARE_STEP_LOWER) or (EC = ESR_EC_SOFTWARE_STEP_SAME);
+end;
+
 function TMacOSMachAdapter.Resume: Boolean;
 var
   Status: Int32;
@@ -2919,9 +3052,11 @@ var
   SignalToDeliver: Int32;
   Stepped: Boolean;
   Regs: TRegisters;
+  Spurious: Int;
 begin
   Result := False;
   FLastFiredWatchpoint := -1;
+  Spurious := 0;
 
   if not FAttached then
   begin
@@ -2987,6 +3122,16 @@ begin
     Sig := WSTOPSIG(Status);
     if (Sig = SIGTRAP) or (Sig = SIGSTOP) or IsStopSignal(Sig) then
       SelectStoppedThread(Sig);
+    { A single-step stop nobody asked for: the kernel reports the step of an
+      earlier PT_STEP a second time, before the thread ran an instruction.
+      Nothing happened, so carry on. }
+    if (Sig = SIGTRAP) and (Spurious < 64) and IsSpuriousStepStop() then
+    begin
+      Inc(Spurious);
+      if gVerbose then
+        WriteLn(StdErr, '[DEBUG] Ignoring a spurious single-step stop');
+      Continue;
+    end;
     if Sig = SIGTRAP then
     begin
       if not HandleTrap() then
@@ -3115,7 +3260,13 @@ begin
 
   KR := mach_vm_write(FTaskPort, Address, UInt(Buffer), Size);
   if KR = KERN_SUCCESS then
+  begin
+    { Flush as the code-page path below does: the target may be an
+      instruction another core has cached }
+    CacheVal := MATTR_VAL_CACHE_FLUSH;
+    vm_machine_attribute(FTaskPort, UInt(Address), Size, MATTR_CACHE, CacheVal);
     Exit(True);
+  end;
 
   { Read-only page — code (r-x) in practice.  Make a private writable copy
     (VM_PROT_COPY: the page is file-backed and code-signed), write, put the
@@ -4012,6 +4163,30 @@ begin
 end;
 
 {$ENDIF}{$ENDIF} { CPU }
+
+{ The Mach thread_info call, under its own name (the AArch64 section declares thread_info too) }
+function mach_thread_identifier(target_act: UInt32; flavor: Int32;
+  thread_info_out: Pointer; var thread_info_outCnt: UInt32): Int32;
+  cdecl; external 'c' name 'thread_info';
+
+{ The 64-bit unique id of the current thread (THREAD_IDENTIFIER_INFO's
+  thread_id, the value pthread_threadid_np returns), which the runtime
+  publishes in its per-thread table.  0 when the kernel does not answer. }
+function TMacOSMachAdapter.GetStopThreadId: UInt64;
+const
+  THREAD_IDENTIFIER_INFO = 4;
+var
+  Info: array[0..2] of UInt64;   // thread_id, thread_handle, dispatch_qaddr
+  Count: UInt32;
+begin
+  Result := 0;
+  if FThreadPort = 0 then
+    Exit;
+  Info[0] := 0;
+  Count := 6;                    // in 32-bit words
+  if mach_thread_identifier(FThreadPort, THREAD_IDENTIFIER_INFO, @Info[0], Count) = 0 then
+    Result := Info[0];
+end;
 
 { The debuggee runs natively, so its instruction set is the one this adapter
   is built for }

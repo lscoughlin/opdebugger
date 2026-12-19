@@ -1,0 +1,8 @@
+run
+continue
+callstack 2
+catchcancel
+continue
+frame 3
+continue
+quit

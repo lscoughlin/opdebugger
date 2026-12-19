@@ -24,6 +24,10 @@ type
     Reason: TStopReason;
     { Exception class and message, for srException. }
     Text: String;
+    { For a step that ended because the fibre it followed exited or was
+      cancelled before the step completed: the engine's message, else ''.
+      It belongs to this stop only, so it is reported once. }
+    StepMessage: String;
     ExitCode: Int;
   end;
 
@@ -54,6 +58,19 @@ type
     procedure Pause;
     { Stop when the program raises an exception (the default). }
     procedure SetCatchExceptions(ACatch: Boolean);
+    { The program's fibre table, or nil when the program has none or is not
+      loaded.  The same reader is returned on every call until Launch; it
+      is invalidated at each resume, so its reads show the stopped program. }
+    function FibreTable: IFibreTable;
+    { Select the fibre whose stack Frames, Locals and Evaluate see, or clear
+      the selection with 0.  False when the fibre is unknown, or runs on an
+      OS thread other than the stop thread (its registers are not readable);
+      the selection is then unchanged. }
+    function SelectFibre(AId: UInt64): Boolean;
+    { The fibre selected by SelectFibre, 0 for none }
+    function SelectedFibreId: UInt64;
+    { The OS thread the program stopped on; 0 when unknown }
+    function StopThreadId: UInt64;
   end;
 
 function StopInfo(AReason: TStopReason; const AText: String = ''; AExitCode: Int = 0): TStopInfo;
@@ -64,6 +81,7 @@ function StopInfo(AReason: TStopReason; const AText: String; AExitCode: Int): TS
 begin
   Result.Reason := AReason;
   Result.Text := AText;
+  Result.StepMessage := '';
   Result.ExitCode := AExitCode;
 end;
 

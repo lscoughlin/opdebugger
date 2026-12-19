@@ -40,6 +40,7 @@ tests/integration/test_*
 *.swp
 *~
 .DS_Store
+.codegraph
 
 # Debug files
 *.dbg
